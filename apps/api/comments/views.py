@@ -31,7 +31,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.api.accounts.permissions import IsAuthenticatedOptIn
-from apps.api.common.errors import MSG_BAD_CURSOR, MSG_RATE_LIMITED, ApiError
+from apps.api.common.errors import (
+    MSG_BAD_CURSOR,
+    MSG_CATALOG_UNAVAILABLE,
+    MSG_RATE_LIMITED,
+    ApiError,
+)
 from apps.api.common.pagination import decode_cursor, encode_cursor
 
 from .models import (
@@ -125,7 +130,7 @@ class CommentCollectionView(APIView):
         try:
             exists = repository.get_title(str(title_id)) is not None
         except repository.GraphUnavailable:
-            raise ApiError("کاتالوگ در دسترس نیست.", status.HTTP_503_SERVICE_UNAVAILABLE)
+            raise ApiError(MSG_CATALOG_UNAVAILABLE, status.HTTP_503_SERVICE_UNAVAILABLE)
         if not exists:
             raise ApiError("این اثر در کاتالوگ نیست.", status.HTTP_404_NOT_FOUND)
 

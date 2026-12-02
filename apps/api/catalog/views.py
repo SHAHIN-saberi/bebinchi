@@ -19,7 +19,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.api.common.errors import MSG_NOT_FOUND, ApiError
+from apps.api.common.errors import MSG_CATALOG_UNAVAILABLE, MSG_NOT_FOUND, ApiError
 from apps.api.common.pagination import StandardPagination
 
 from . import repository
@@ -84,14 +84,20 @@ class TitleListView(APIView):
         }
         sort = (params.get("sort") or "title").strip()
 
-        total = repository.count_titles(filters)
+        try:
+            total = repository.count_titles(filters)
+        except repository.GraphUnavailable:
+            raise ApiError(MSG_CATALOG_UNAVAILABLE, status.HTTP_503_SERVICE_UNAVAILABLE)
         last_page = max(1, math.ceil(total / page_size))
         if page > last_page:
             raise ApiError(MSG_NOT_FOUND, status.HTTP_404_NOT_FOUND)
 
-        records = repository.list_titles(
-            filters, sort=sort, skip=(page - 1) * page_size, limit=page_size
-        )
+        try:
+            records = repository.list_titles(
+                filters, sort=sort, skip=(page - 1) * page_size, limit=page_size
+            )
+        except repository.GraphUnavailable:
+            raise ApiError(MSG_CATALOG_UNAVAILABLE, status.HTTP_503_SERVICE_UNAVAILABLE)
         results = TitleListSerializer(records, many=True).data
 
         base = request.build_absolute_uri(request.path)
@@ -129,9 +135,7 @@ class TitleDetailView(APIView):
         try:
             record = repository.get_title(str(title_id))
         except repository.GraphUnavailable:
-            raise ApiError(
-                "سامانه‌ی محتوا هنوز آماده نیست.", status.HTTP_503_SERVICE_UNAVAILABLE
-            )
+            raise ApiError(MSG_CATALOG_UNAVAILABLE, status.HTTP_503_SERVICE_UNAVAILABLE)
         if record is None:
             raise ApiError(MSG_NOT_FOUND, status.HTTP_404_NOT_FOUND)
 

@@ -31,6 +31,10 @@ MSG_MAINTENANCE = "سامانه موقتاً در حال به‌روزرسانی
 MSG_NOT_FOUND = "موردی پیدا نشد."
 MSG_FORBIDDEN = "اجازه‌ی این کار را ندارید."
 MSG_METHOD = "این روش درخواست پشتیبانی نمی‌شود."
+# Graph (Neo4j) unreachable while serving the catalogue or a title detail.
+# Health probes stay detail-free (C-464); a user-facing 503 still has to say
+# something, and "not found" would be a lie about a title that exists.
+MSG_CATALOG_UNAVAILABLE = "کاتالوگ در حال حاضر در دسترس نیست. کمی بعد دوباره تلاش کن."
 MSG_BAD_REQUEST = "درخواست معتبر نیست."
 
 
