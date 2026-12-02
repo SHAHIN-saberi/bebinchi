@@ -58,6 +58,12 @@ class TrainedEngine(Engine):
             if registry.get("stage2") else None
         )
         self._feature_index: dict[str, list[int]] = registry["stage1"]["item_features"]
+        # Feature → column index for the *user* matrix; absent in a registry
+        # written before user features existed, which degrades to no age
+        # feature rather than to a crash.
+        self._user_feature_index: dict[str, int] = registry["stage1"].get(
+            "user_features", {}
+        )
         self._catalogue: list[str] = registry["catalogue"]
 
     @staticmethod
@@ -75,7 +81,7 @@ class TrainedEngine(Engine):
 
         from apps.api.catalog import repository
 
-        user_features = self._user_feature_rows(user_id)
+        user_features = self._user_feature_matrix([user_id])
         scores = self._stage1.predict(  # type: ignore[attr-defined]
             user_ids=np.zeros(1, dtype=np.int32),
             item_ids=np.arange(len(self._catalogue), dtype=np.int32),
@@ -109,21 +115,74 @@ class TrainedEngine(Engine):
             candidate.age_band = record.age_band
         return picked
 
-    def _user_feature_rows(self, user_id: str):
-        """Placeholder: user-feature matrix comes from the training pipeline.
+    def _user_feature_matrix(self, user_ids: list[str]):
+        """`csr_matrix` over the approved user features (§16.12, C-478).
 
-        Kept explicit rather than silently returning zeros, because a silent
-        zero matrix would look like a working personalisation to a reader of
-        the report while serving popularity.
+        Stage 1 has exactly **one** user feature family, `age_user:<bucket>`,
+        and it exists only when the account has an age. Everything else about
+        a user reaches the model through their interaction row, not through
+        features. Building this at inference time from the stored profile is
+        therefore the whole job — and it must match training exactly, which is
+        why the bucket helper comes from the taxonomy module rather than being
+        re-implemented here.
+
+        An account with no age gets an all-zero row, which is what a
+        zero-feature user looked like during training. That is a legitimate
+        state, unlike a silently zero matrix for *every* user: rows are only
+        ever built for the user being scored.
         """
-        raise NotImplementedError(
-            "user-feature matrix is produced by scripts/build_models.py"
-        )
+        import numpy as np
+        from scipy import sparse
+
+        from apps.api.accounts.models import User
+        from apps.api.catalog.taxonomy.age import age_user_bucket
+
+        wanted = [str(value) for value in user_ids]
+        ages = {
+            str(key): value
+            for key, value in User.objects.filter(id__in=wanted).values_list(
+                "id", "age_years"
+            )
+        }
+
+        rows: list[int] = []
+        columns: list[int] = []
+        for row, user_id in enumerate(wanted):
+            bucket = age_user_bucket(ages.get(user_id))
+            if bucket is None:
+                continue
+            index = self._user_feature_index.get(f"age_user:{bucket}")
+            if index is None:
+                # A registry written before this feature existed is not a
+                # crash: the row has no age feature, like an account without
+                # an age.
+                continue
+            rows.append(row)
+            columns.append(index)
+
+        width = max(1, len(self._user_feature_index))
+        values = np.ones(len(rows), dtype=np.float32)
+        return sparse.csr_matrix((values, (rows, columns)), shape=(len(wanted), width))
 
     # -- stage 2 ------------------------------------------------------------
     def rerank(self, user_id: str, candidates: list[Candidate]) -> list[Candidate]:
         if self._stage2 is None:
             raise NotImplementedError("stage 2 artefact is not registered")
         from .stage2_rerank import rerank_candidates
+        from .user_features import build_taste
 
-        return rerank_candidates(self._stage2, user_id, candidates)
+        # Without the user's own genres and moods, `genre_overlap` and
+        # `mood_alignment` would both be 0 for everyone, and the head would
+        # order the pool by stage-1 score with extra steps. `build_taste`
+        # degrades to an empty taste when the graph is unavailable, which is
+        # the same neutral state — but it is *read*, not assumed.
+        taste = build_taste(user_id)
+        if taste.is_empty:
+            logger.info("rerank_without_user_taste user=%s", user_id)
+        return rerank_candidates(
+            self._stage2,
+            user_id,
+            candidates,
+            user_genres=taste.genres,
+            user_moods=taste.moods,
+        )

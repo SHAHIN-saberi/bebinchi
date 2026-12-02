@@ -31,6 +31,32 @@ def band_for_age(age: int | None) -> str | None:
     return "18+"
 
 
+#: §16.12 user feature: `age_user:<bucket>` when the account has an age.
+USER_AGE_BUCKETS = ("13-17", "18-24", "25-34", "35-44", "45+")
+
+
+def age_user_bucket(age: int | None) -> str | None:
+    """The stage-1 user feature for an age, or `None` when unset (C-478).
+
+    The five buckets are the approved ones and are *not* the display age bands:
+    a 17-year-old is `13-17` here and `16+` for the age gate, and the two must
+    not be conflated.
+    """
+    if age is None:
+        return None
+    if 13 <= age <= 17:
+        return "13-17"
+    if 18 <= age <= 24:
+        return "18-24"
+    if 25 <= age <= 34:
+        return "25-34"
+    if 35 <= age <= 44:
+        return "35-44"
+    if age >= 45:
+        return "45+"
+    return None                       # below the approved registration floor
+
+
 def intensity_bucket(intensity: int | None) -> str | None:
     """Model bucket for a 1–10 intensity; 0 and unknown produce no feature (C-472)."""
     if intensity is None or intensity <= 0:
