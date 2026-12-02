@@ -53,7 +53,7 @@ def _delete_photo(user: User) -> None:
 def delete_account(user: User) -> str:
     """Delete the account and return the audit mode used."""
     pseudonym = uuid.uuid4().hex
-    retain = bool(LOCAL_ONLY_BOUNDARY and getattr(settings, "BBCHI_ALLOW_RETENTION", True))
+    retain = bool(LOCAL_ONLY_BOUNDARY and getattr(settings, "BBCHI_ALLOW_RETENTION", False))
     mode = AccountDeletionAudit.Mode.ANONYMISED if retain else AccountDeletionAudit.Mode.PURGED
 
     with transaction.atomic():
@@ -87,7 +87,7 @@ def _handle_audit_rows(user) -> None:
         delete_actor_rows,
     )
 
-    if LOCAL_ONLY_BOUNDARY and getattr(settings, "BBCHI_ALLOW_RETENTION", True):
+    if LOCAL_ONLY_BOUNDARY and getattr(settings, "BBCHI_ALLOW_RETENTION", False):
         anonymise_actor_rows(user.id, f"deleted-{uuid.uuid4().hex}")
     else:
         delete_actor_rows(user.id)

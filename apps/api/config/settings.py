@@ -222,6 +222,10 @@ NEO4J_PASSWORD = _env("BBCHI_NEO4J_PASSWORD", "") or ""
 
 TRAIN_SEED = int(_env("BBCHI_TRAIN_SEED", "20261019"))
 RECOMMENDER_ENABLED = _env_bool("BBCHI_RECOMMENDER_ENABLED", True)
+# C-460/C-176: keeping de-identified history is allowed only while the
+# deployment boundary is local-only; flipping this to false forces deletion.
+BBCHI_ALLOW_RETENTION = _env_bool("BBCHI_ALLOW_RETENTION", True)
+BBCHI_TRUST_PROXY = _env_bool("BBCHI_TRUST_PROXY", False)
 PHOTO_MAX_BYTES = int(_env("BBCHI_PHOTO_MAX_BYTES", str(2 * 1024 * 1024)))
 
 RECOMMENDATION_PAGE_SIZE = 10
