@@ -1,0 +1,23 @@
+# Local data, trained models and generated artefacts — never committed.
+data/
+models/
+*.zip
+*.tar
+*.dump
+*.sqlite3
+*.db
+
+# Node / Python
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+dist/
+build/
+*.egg-info/
+
+# Local secrets and runtime state
+.env
+*.local
+.DS_Store

@@ -1,0 +1,177 @@
+"""Catalog contract tests (§16.10, C-138, C-140–C-159, C-256–C-263)."""
+
+from __future__ import annotations
+
+import pytest
+
+pytestmark = pytest.mark.django_db
+
+
+def seed(graph):
+    drama = graph.add_title(
+        title_fa="جدایی نادر از سیمین", title_original="A Separation",
+        title_en="A Separation", release_year=2011, age_band="12+",
+        genres=[("drama", "genre")], moods=["melancholic"],
+    )
+    horror = graph.add_title(
+        title_fa="هیولا", title_original="Monster", release_year=2014,
+        content_type="animation", animation_subtype="series",
+        age_band="16+", age_is_fallback=True,
+        genres=[("horror", "genre"), ("mecha", "subgenre")], moods=["dark"],
+    )
+    # An unassessed band counts as the fallback band everywhere (C-494).
+    unknown_age = graph.add_title(
+        title_fa="ناشناخته", title_original="Unknown", release_year=1999,
+        age_band=None, age_numeric=None, age_is_fallback=False,
+    )
+    return drama, horror, unknown_age
+
+
+def test_list_is_public_and_uses_the_approved_envelope(api, graph):
+    """C-138: catalog reads need no session; C-140: count/next/previous/results."""
+    seed(graph)
+    response = api.get("/api/titles/")
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"count", "next", "previous", "results"}
+    assert body["count"] == 3
+    assert body["previous"] is None
+
+
+def test_list_item_fields_are_exactly_the_approved_ones(api, graph):
+    """§16.10 list item: no synopsis, no cast, no moods, poster always null."""
+    seed(graph)
+    item = api.get("/api/titles/").json()["results"][0]
+    assert set(item) == {
+        "id", "title_fa", "title_original", "title_en", "content_type",
+        "animation_subtype", "release_year", "age_band",
+        "age_rating_is_fallback", "genres", "poster_url",
+    }
+    assert item["poster_url"] is None
+
+
+def test_audience_facet_never_appears_as_a_genre(api, graph):
+    """C-469/C-505: an audience tag is not a genre on the wire."""
+    title = graph.add_title(
+        title_original="Anime Thing", content_type="animation",
+        genres=[("shounen", "audience"), ("action", "genre")],
+    )
+    item = api.get(f"/api/titles/{title.id}/").json()
+    keys = {genre["key"] for genre in item["genres"]}
+    assert keys == {"action"}
+
+
+def test_unknown_age_band_is_rendered_as_the_fallback_plus_a_warning(api, graph):
+    """C-074/C-494: an unassessed title is never shown as an empty badge."""
+    _, _, unknown = seed(graph)
+    item = next(
+        row for row in api.get("/api/titles/").json()["results"]
+        if row["id"] == unknown.id
+    )
+    assert item["age_band"] == "12+"
+    assert item["age_rating_is_fallback"] is True
+
+    detail = api.get(f"/api/titles/{unknown.id}/").json()
+    assert detail["age_warning_fa"] == "ممکن است رده‌بندی سنی دقیق نباشد"
+
+
+def test_genre_labels_are_persian(api, graph):
+    seed(graph)
+    rows = api.get("/api/titles/").json()["results"]
+    drama = next(row for row in rows if row["title_original"] == "A Separation")
+    assert drama["genres"] == [{"key": "drama", "label_fa": "درام"}]
+
+
+def test_filters_combine_and_unknown_values_are_ignored(api, graph):
+    seed(graph)
+    assert api.get("/api/titles/?content_type=animation").json()["count"] == 1
+    assert api.get("/api/titles/?genre=drama").json()["count"] == 1
+    assert api.get("/api/titles/?mood=dark").json()["count"] == 1
+    # An unknown filter value must show the catalogue, not an error page.
+    unknown = api.get("/api/titles/?genre=not_a_genre")
+    assert unknown.status_code == 200
+    assert unknown.json()["count"] == 3
+
+
+def test_age_band_max_means_that_band_and_below(api, graph):
+    """§16.10: `age_band_max` is a ceiling, not an equality filter.
+
+    Seeded bands are 12+, 16+ and unassessed; the unassessed one is counted as
+    the fallback band `12+` (C-494), so the ceiling admits two of three.
+    """
+    seed(graph)
+    # `+` must be percent-encoded in a query string; an unencoded `+` arrives
+    # as a space and is then an unknown value, which §16.10 says to ignore.
+    assert api.get("/api/titles/?age_band_max=12%2B").json()["count"] == 2
+    assert api.get("/api/titles/?age_band_max=16%2B").json()["count"] == 3
+
+
+def test_unencoded_plus_is_an_unknown_value_not_an_error(api, graph):
+    """A hand-typed `age_band_max=12+` must not 500 or 400 — just be ignored."""
+    seed(graph)
+    response = api.get("/api/titles/?age_band_max=12+")
+    assert response.status_code == 200
+    assert response.json()["count"] == 3
+
+
+def test_search_is_case_insensitive_and_trimmed(api, graph):
+    seed(graph)
+    assert api.get("/api/titles/?q=  separation  ").json()["count"] == 1
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-3", "1.5"])
+def test_malformed_page_is_a_400_with_detail(api, graph, bad):
+    """C-146: a bad `page` is a 400 in the governed body shape."""
+    seed(graph)
+    response = api.get(f"/api/titles/?page={bad}")
+    assert response.status_code == 400
+    assert set(response.json()) == {"detail"}
+
+
+def test_age_filter_actually_reaches_the_repository(api, graph):
+    """Guard against a filter that is parsed but never applied."""
+    drama, _, _ = seed(graph)
+    graph.titles[drama.id].age_band = "18+"
+    body = api.get("/api/titles/?age_band_max=12%2B").json()
+    ids = {row["id"] for row in body["results"]}
+    assert drama.id not in ids
+    # 16+ is out of range and the 18+ title is now out too; the unassessed
+    # one remains, counted at the fallback band.
+    assert body["count"] == 1
+
+
+def test_page_size_is_clamped_at_one_hundred(api, graph):
+    """C-143: a request above the maximum is capped, not refused."""
+    for index in range(105):
+        graph.add_title(title_original=f"Title {index:03d}")
+    body = api.get("/api/titles/?page_size=1000").json()
+    assert len(body["results"]) == 100
+
+
+def test_page_beyond_the_last_is_a_404(api, graph):
+    """C-147: a page past the end is 404, not an empty envelope."""
+    seed(graph)
+    response = api.get("/api/titles/?page=99")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "موردی پیدا نشد."}
+
+
+def test_detail_adds_synopsis_and_credits_but_not_the_email_of_anyone(api, graph):
+    drama, _, _ = seed(graph)
+    graph.titles[drama.id].synopsis_fa = "خلاصه"
+    graph.titles[drama.id].credits = [
+        {"person_id": "p1", "name": "اصغر فرهادی", "role": "director",
+         "billing_order": None},
+        {"person_id": "p2", "name": "لیلا حاتمی", "role": "actor", "billing_order": 0},
+    ]
+    body = api.get(f"/api/titles/{drama.id}/").json()
+    assert body["synopsis_fa"] == "خلاصه"
+    assert body["directors"][0]["name"] == "اصغر فرهادی"
+    assert body["cast"][0]["name"] == "لیلا حاتمی"
+    assert "email" not in str(body)
+
+
+def test_unknown_title_id_is_404_with_detail(api, graph):
+    response = api.get("/api/titles/00000000-0000-4000-8000-000000000000/")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "موردی پیدا نشد."}
