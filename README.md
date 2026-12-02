@@ -13,12 +13,21 @@ A Persian-language recommender for films, series and animation. LightFM proposes
 | `GENRE_TAXONOMY_SURVEY.md` | Historical research notes only — not normative. |
 | `AGE_RATING_CROSSWALK_PROPOSAL.md` | Age mapping table and the per-title fallback rule. |
 | `طرح_نهایی_V1_فارسی_برای_تأیید.md` | Plain Persian summary for the user's approval — **the gate to start coding**. |
-| `docs/` (planned) | data dictionary, architecture, evaluation results, runbook, thesis source. |
+| `docs/runbook.md` | First run, everyday commands, environment table, roles, the three recommender states, backup/restore, training, test commands, known limits. |
+| `docs/` (planned) | data dictionary, architecture, evaluation results, thesis source. |
 | `google_drive/` | The supplied source material: proposal PDF/DOCX, university template, dataset and workspace bundles. |
 
 ## Status
 
-Design closed on 2026-12-02: 0 V1-blocking OPENs, 3 deferred post-V1 (branding, production persistence, hosting). No application code exists yet — by design, coding starts only after the user approves the Persian summary file.
+Design closed on 2026-12-02: 0 V1-blocking OPENs, 3 deferred post-V1 (branding, production persistence, hosting).
+
+| Layer | State |
+|---|---|
+| Backend (Django + DRF) | implemented; 142 contract and unit tests green |
+| Frontend (React 19 + Vite + Tailwind 4) | implemented, RTL, self-hosted Vazirmatn; 54 unit + 18 component tests green |
+| Deploy (one image, PID-1 supervisor, Compose) | written; **not yet built** — the authoring environment has no Docker daemon |
+| Model artefacts (`models/`) | not trained yet; without them only the recommendation route degrades, to the approved 503 |
+| E2E (Playwright, `tests/run-e2e.mjs`) | not written |
 
 ## What V1 will be
 
@@ -27,15 +36,34 @@ Design closed on 2026-12-02: 0 V1-blocking OPENs, 3 deferred post-V1 (branding, 
 - Two-stage recommender, full-catalogue offline evaluation with bootstrap confidence intervals, ten-item infinite-scroll batches over an immutable snapshot.
 - Accounts with consent-gated personalisation, ratings, behavioural events, comments and moderation, profile photos, and a manual archive/restore.
 
-## Run (once implemented)
+## Run
 
 ```bash
-cp .env.example .env      # fill BBCHI_SECRET_KEY and BBCHI_NEO4J_PASSWORD
-docker compose -f infra/compose/compose.yaml up --build
+./scripts/dev_up.sh
 # → http://localhost:8000  (APP_PORT overrides)
 ```
 
-Tests: `python apps/api/manage.py test tests/api/`, `node --import=tsx --test "tests/web/**/*.test.ts?(x)"`, `node tests/run-e2e.mjs`.
+The script creates `.env` with fresh secrets (mode 600, never printed), builds
+and starts the single container, polls `/health/ready` for up to 180 s, and
+offers to create the first administrator with the password read from a
+non-echoing prompt and passed through stdin. `docs/runbook.md` covers the
+first-run failure modes, everyday commands, backup/restore and training.
+
+## Tests
+
+```bash
+# backend/API: 142 tests
+BBCHI_ALLOW_INSECURE_DEV=1 python -m pytest tests/api -q
+
+# frontend: 54 unit + 18 component tests
+./tests/web/run.sh
+
+# type-check and build
+cd apps/web && npm run typecheck && npm run build
+```
+
+`BBCHI_ALLOW_INSECURE_DEV=1` is needed only outside the container, where the
+settings refuse to start with a development secret or an insecure cookie.
 
 ## Source terms
 
