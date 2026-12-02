@@ -23,9 +23,9 @@ Design closed on 2026-12-02: 0 V1-blocking OPENs, 3 deferred post-V1 (branding, 
 
 | Layer | State |
 |---|---|
-| Backend (Django + DRF) | implemented; 142 contract and unit tests green |
+| Backend (Django + DRF) | implemented; 151 contract, unit and supervisor tests green |
 | Frontend (React 19 + Vite + Tailwind 4) | implemented, RTL, self-hosted Vazirmatn; 54 unit + 18 component tests green |
-| Deploy (one image, PID-1 supervisor, Compose) | written; **not yet built** — the authoring environment has no Docker daemon |
+| Deploy (one image, PID-1 supervisor, Compose) | written; the Neo4j password bootstrap, static-file pipeline and `.dockerignore` were corrected and the static pipeline was verified end-to-end against WhiteNoise. The image itself is **not yet built** — the authoring environment has no Docker daemon, so the Dockerfile is unexecuted |
 | Model artefacts (`models/`) | not trained yet; without them only the recommendation route degrades, to the approved 503 |
 | E2E (Playwright, `tests/run-e2e.mjs`) | not written |
 
@@ -52,8 +52,8 @@ first-run failure modes, everyday commands, backup/restore and training.
 ## Tests
 
 ```bash
-# backend/API: 142 tests
-BBCHI_ALLOW_INSECURE_DEV=1 python -m pytest tests/api -q
+# backend/API + supervisor: 151 tests
+BBCHI_ALLOW_INSECURE_DEV=1 python -m pytest tests -q
 
 # frontend: 54 unit + 18 component tests
 ./tests/web/run.sh

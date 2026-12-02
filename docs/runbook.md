@@ -39,20 +39,33 @@ section 8 below — the numbers in the specification are targets, not results.
 ### Why readiness can take a while
 
 `/health/ready` is 200 only when SQLite is writable, `RETURN 1` succeeds on
-Neo4j, and the maintenance flag is absent (C-464). Neo4j on a first run has to
-initialise its store before Bolt answers, which is the 20–60 s part. The
-supervisor waits for it and only then starts Django, so a slow first boot shows
-as `not_ready` with `"reason": "graph"`, not as a crash.
+Neo4j, and the maintenance flag is absent (C-464). On a first run the
+supervisor sets the graph password, starts Neo4j, waits for Bolt, then runs
+`collectstatic` and `migrate` before starting Django. Neo4j initialising its
+store is the 20–60 s part; until Django is up there is nothing to poll, so a
+slow first boot shows as connection refused on `${APP_PORT}`, not as a crash.
+
+On a **fresh volume only**, the password is handed to
+`neo4j-admin dbms set-initial-password` as a positional argument, because
+Neo4j 5.26 has no stdin or `@file` form and explicitly disables picocli's
+`@file` expansion. The value therefore appears in that short-lived child's
+argv — visible only inside this single-user container — and every line the
+command prints is redacted by the supervisor before it is logged. That is the
+narrowest form Neo4j permits; the alternative, presigning `dbms/auth.ini`, is
+fragile because Neo4j only applies it while the system graph still has the
+default user.
 
 ### If it never becomes ready
 
 | Last log says | Meaning | What to do |
 |---|---|---|
+| `set-initial-password failed` | the value is shorter than 8 characters, or the data volume is not writable by uid 7474 | fix `.env` and `docker compose ... down -v` to start from a fresh volume |
 | `neo4j` never prints `Started` | JVM memory or volume permissions | `docker compose ... logs app`; check free RAM (512 MiB heap + 512 MiB page cache are reserved) |
 | `supervisor: neo4j exited` | Neo4j refused to start | the line above it has the reason; a corrupt store needs section 6 |
 | `migrate failed` | SQLite volume mounted read-only or full | `docker compose ... down`, check disk, start again |
 | `not_ready reason=db` but Neo4j is up | data volume permission | the runtime user is uid 10001; a volume created by another user must be recreated |
 | `address already in use` | `APP_PORT` taken | `APP_PORT=8010 ./scripts/dev_up.sh` |
+| `collectstatic failed` | the data volume is read-only or full | `docker compose ... down`, check disk, start again |
 
 ---
 
@@ -90,11 +103,11 @@ is documented in `.env.example`; the ones an operator actually touches:
 | Variable | Default | Effect |
 |---|---|---|
 | `BBCHI_SECRET_KEY` | — (required) | Django secret; changing it invalidates sessions, not password hashes |
-| `BBCHI_NEO4J_PASSWORD` | — (required) | Neo4j `neo4j` user password, re-established by the supervisor on startup |
+| `BBCHI_NEO4J_PASSWORD` | — (required) | Neo4j `neo4j` password. Applied **once**, on the first start of a fresh data volume; changing it later does not change an existing graph password |
 | `APP_PORT` | `8000` | the only published port |
 | `BBCHI_ALLOWED_HOSTS` | `*` | host header allow-list; `*` is the local demo default |
 | `BBCHI_DEBUG` | `0` | must stay `0` for the built app: `DEBUG=1` switches off the hashed-static manifest |
-| `BBCHI_WHITENOISE` | `1` in the image | serve `dist/` with the manifest storage |
+| `BBCHI_WHITENOISE` | `1` in the image | serve the collected bundle with the manifest storage. The supervisor sets it for its children, so a missing value in `.env` cannot ship an unstyled app |
 | `BBCHI_RECOMMENDER_ENABLED` | `1` | kill switch: `0` makes the recommendation route answer the approved 503 |
 | `BBCHI_ALLOW_RETENTION` | `1` | retains de-identified history after account deletion; allowed only on the local-only boundary (C-460). Set `0` to delete |
 | `BBCHI_COOKIE_SECURE`, `BBCHI_SSL_REDIRECT` | `0` | only for a future HTTPS proxy; leave `0` locally |
