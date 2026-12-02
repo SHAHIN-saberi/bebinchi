@@ -248,18 +248,26 @@ recommendation request.
 # backend/API contract tests (102 + 9 tests)
 BBCHI_ALLOW_INSECURE_DEV=1 python -m pytest tests/api -q
 
-# frontend unit tests (54 tests, node:test + tsx)
-./tests/web/unit/run.sh
+# frontend suites: 54 pure-logic + 18 component tests (node:test + tsx + JSDOM)
+./tests/web/run.sh            # both layers
+./tests/web/run.sh unit       # pure logic only
+./tests/web/run.sh components # React DOM only
 
 # type-check and build the SPA
-cd apps/web && npx tsc --noEmit && npm run build
+cd apps/web && npm run typecheck && npm run build
 ```
 
-`tests/web/unit/run.sh` copies the suite into `apps/web/.unit-tests/` before
-running it, because `node --test` resolves imports from the test file's own
-directory and `tests/web/unit` cannot see `apps/web/node_modules`. The copy is
-removed afterwards, including on failure. `apps/web/npm test` delegates to the
-same script.
+`tests/web/run.sh` copies each layer into `apps/web/.web-tests/` before running
+it, because `node --test` resolves imports from the test file's own directory
+and `tests/web/` cannot see `apps/web/node_modules`. The copy is removed
+afterwards, including on failure; `apps/web/npm test` delegates to the same
+script.
+
+Component suites start with `import React from "react"`. `tsx` compiles TSX
+through the app's compiler configuration, which does not inject the automatic
+runtime, so without the binding the first `render` throws `React is not
+defined`. The runner's header explains this; the unit layer is the part that
+`npm run typecheck` covers.
 
 E2E (`tests/run-e2e.mjs`, Playwright) is the C-445 gate and needs a Docker
 daemon; it is not run from this runbook's other sections.

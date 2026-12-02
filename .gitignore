@@ -26,5 +26,5 @@ var/
 # TypeScript incremental build info
 *.tsbuildinfo
 
-# Scratch copy of the web unit tests (tests/web/unit/run.sh)
-apps/web/.unit-tests/
+# Scratch copy of the web suites (tests/web/run.sh)
+apps/web/.web-tests/
