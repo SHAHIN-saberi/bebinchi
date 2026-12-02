@@ -19,7 +19,7 @@ export const COPY = {
   snapshotExpired: "فهرست پیشنهادها منقضی شده است.",
   commentsLoadFailed: "دریافت نظرها ناموفق بود. دوباره تلاش کن.",
   retry: "تلاش دوباره",
-  ageFallbackWarning: "ممکن است ردهبندی سنی دقیق نباشد",
+  ageFallbackWarning: "ممکن است رده\u200cبندی سنی دقیق نباشد",
   maintenance: "سامانه موقتاً در حال بهروزرسانی است. کمی بعد دوباره تلاش کن.",
   unknownUser: "کاربر",
   emailTaken: "این ایمیل قبلاً ثبت شده است.",

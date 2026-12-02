@@ -21,3 +21,10 @@ build/
 .env
 *.local
 .DS_Store
+# Default data root when BBCHI_DATA_DIR is unset (test artefacts, uploads)
+var/
+# TypeScript incremental build info
+*.tsbuildinfo
+
+# Scratch copy of the web unit tests (tests/web/unit/run.sh)
+apps/web/.unit-tests/
