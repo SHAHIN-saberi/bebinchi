@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""PID-1 supervisor for the combined V1 container (§16.3, C-462).
+
+Standard library only. Three children, in a fixed order:
+
+    neo4j console  → wait for bolt :7687 (180 s) → migrate → runserver
+
+The contract this file implements, clause by clause from §16.3:
+
+1. `SIGTERM`/`SIGINT` are handled; every child gets its own process group so a
+   group kill cannot orphan a grandchild.
+2. If the graph store has never been initialised, the Neo4j password is set
+   through `neo4j-admin` with the value on **stdin** — never argv, never a log
+   line.
+3. Neo4j is polled on `127.0.0.1:7687` once a second for at most 180 s. On
+   timeout the child is killed and the process exits 1 with one actionable
+   line naming the port and Neo4j's last error.
+4. Django runs `migrate --noinput`, then `runserver --noreload`. `runserver` is
+   deliberate: the approved dependency set has no WSGI server, and this is a
+   local single-user demo. A one-time notice says so.
+5. Reaping is a `waitpid(WNOHANG)` loop. A Django exit stops Neo4j and returns
+   Django's code; a Neo4j exit stops Django and returns non-zero; a clean
+   `SIGTERM` stops Django first (10 s) then Neo4j (30 s), and exits 0.
+6. Log lines are `ts level component message`. Nothing secret, no photo path,
+   no comment body and no archive content is ever printed.
+
+An idle tick (every 60 s) also removes archives past their TTL, which is the
+only scheduled work in the process (§16.3, C-438).
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+# --------------------------------------------------------------------------
+# Constants that come straight from the decisions
+# --------------------------------------------------------------------------
+NEO4J_BOLT_PORT = 7687
+BOLT_WAIT_SECONDS = 180
+DJANGO_TERM_GRACE = 10
+NEO4J_TERM_GRACE = 30
+IDLE_TICK_SECONDS = 60
+
+NEO4J_HOME = Path("/opt/neo4j")
+NEO4J_DATA = Path("/var/lib/bbchi/neo4j/data")
+NEO4J_UID = 7474
+APP_UID = 10001
+APP_HOME = Path("/var/lib/bbchi")
+
+_shutting_down = False
+
+
+def log(level: str, component: str, message: str) -> None:
+    """One line, always: `ts level component message` (§16.3 clause 7)."""
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"{stamp} {level:<5} {component:<8} {message}", flush=True)
+
+
+def set_owner(path: Path, uid: int) -> None:
+    """Repair ownership of a mount point, and refuse a surprise owner.
+
+    Docker creates a named volume root-owned; the first run has to fix that.
+    A directory owned by *another* non-root user is a configuration error the
+    operator must see, not something to chown over silently.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    stat = path.stat()
+    if stat.st_uid in (0, uid):
+        try:
+            os.chown(path, uid, uid)
+        except PermissionError as exc:          # pragma: no cover - non-root run
+            log("ERROR", "supervisor", f"cannot chown {path}: {exc.strerror}")
+        return
+    log(
+        "ERROR",
+        "supervisor",
+        f"{path} is owned by uid {stat.st_uid}; expected {uid}. "
+        "Fix the volume mount or remove the volume.",
+    )
+    sys.exit(1)
+
+
+def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def start(cmd: list[str], component: str, *, uid: int | None = None,
+          env: dict[str, str] | None = None, cwd: str | None = None) -> subprocess.Popen:
+    def demote() -> None:
+        if uid is not None:
+            os.setgid(uid)
+            os.setuid(uid)
+
+    log("INFO", component, f"starting: {cmd[0]} {cmd[1] if len(cmd) > 1 else ''}".strip())
+    return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+        cmd,
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+        env=env or child_env(),
+        cwd=cwd,
+        preexec_fn=demote if uid is not None else None,
+        start_new_session=True,
+    )
+
+
+def wait_for_port(port: int, timeout: int) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _shutting_down:
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=2):
+                return True
+        except OSError:
+            time.sleep(1)
+    return False
+
+
+def python_bin() -> str:
+    return sys.executable or "python3"
+
+
+def bootstrap_graph_password() -> None:
+    """Set the initial password once, via stdin, with no echo and no argv.
+
+    Neo4j refuses to start until a password exists. The `auth` file is the
+    marker: once it exists, the password was set and the operator owns it.
+    """
+    auth_marker = NEO4J_DATA / "dbms" / "auth"
+    if auth_marker.exists():
+        return
+
+    password = os.environ.get("BBCHI_NEO4J_PASSWORD", "")
+    if not password:
+        log("ERROR", "supervisor", "BBCHI_NEO4J_PASSWORD is required on first start")
+        sys.exit(2)
+
+    log("INFO", "neo4j", "initialising the graph password (stdin, not logged)")
+    env = child_env({
+        "NEO4J_HOME": str(NEO4J_HOME),
+        "NEO4J_CONF": str(NEO4J_HOME / "conf"),
+        "JAVA_HOME": os.environ.get("JAVA_HOME", "/usr/lib/jvm/java-17-openjdk-amd64"),
+    })
+    with subprocess.Popen(  # noqa: S603
+        [str(NEO4J_HOME / "bin" / "neo4j-admin"), "dbms", "set-initial-password", "-"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+        preexec_fn=lambda: (os.setgid(NEO4J_UID), os.setuid(NEO4J_UID)),
+        start_new_session=True,
+    ) as process:
+        out, _ = process.communicate(password, timeout=120)
+    # Neo4j echoes a warning on a short password; print only the first line.
+    first = (out or "").strip().splitlines()
+    if first:
+        log("INFO", "neo4j", first[-1][:200])
+
+
+def neo4j_command() -> list[str]:
+    return [str(NEO4J_HOME / "bin" / "neo4j"), "console"]
+
+
+def django_command(port: int) -> list[str]:
+    return [
+        python_bin(), "-m", "django", "runserver", f"0.0.0.0:{port}", "--noreload",
+    ]
+
+
+def migrate() -> bool:
+    log("INFO", "django", "applying migrations")
+    result = subprocess.run(  # noqa: S603
+        [python_bin(), "apps/api/manage.py", "migrate", "--noinput"],
+        env=child_env(),
+        cwd="/app",
+        check=False,
+    )
+    if result.returncode != 0:
+        log("ERROR", "django", f"migrate failed with exit code {result.returncode}")
+        return False
+    return True
+
+
+def stop(process: subprocess.Popen | None, component: str, grace: int) -> None:
+    if process is None or process.poll() is not None:
+        return
+    log("INFO", component, f"stopping (grace {grace}s)")
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        log("WARN", component, "did not stop in time; killing the process group")
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        process.wait(timeout=5)
+
+
+def purge_expired_archives() -> None:
+    """Idle work: expire export staging past its TTL (C-438).
+
+    Errors are swallowed on purpose: a failed cleanup must not take the
+    serving process down.
+    """
+    try:
+        from pathlib import Path as _Path
+
+        ttl = int(os.environ.get("BBCHI_ARCHIVE_TTL_SECONDS", "3600"))
+        root = _Path(os.environ.get("BBCHI_ARCHIVE_DIR", str(APP_HOME / "archives")))
+        if not root.exists():
+            return
+        now = time.time()
+        for entry in root.iterdir():
+            try:
+                if now - entry.stat().st_mtime < ttl:
+                    continue
+                if entry.is_dir():
+                    import shutil
+
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                log("INFO", "cleanup", f"removed expired archive entry {entry.name}")
+            except OSError:
+                continue
+    except Exception as exc:                    # pragma: no cover - defensive
+        log("WARN", "cleanup", f"archive cleanup skipped: {type(exc).__name__}")
+
+
+def on_signal(signum: int, _frame) -> None:
+    global _shutting_down
+    _shutting_down = True
+    log("INFO", "supervisor", f"received signal {signal.Signals(signum).name}")
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)   # we reap explicitly
+
+    port = int(os.environ.get("APP_PORT", "8000"))
+    log("INFO", "supervisor", "starting ببین‌چی")
+
+    set_owner(APP_HOME / "db", APP_UID)
+    set_owner(APP_HOME / "profile-photos", APP_UID)
+    set_owner(APP_HOME / "archives", APP_UID)
+    set_owner(NEO4J_DATA, NEO4J_UID)
+    set_owner(APP_HOME / "neo4j" / "logs", NEO4J_UID)
+
+    purge_expired_archives()
+
+    bootstrap_graph_password()
+
+    graph = start(
+        neo4j_command(),
+        "neo4j",
+        uid=NEO4J_UID,
+        env=child_env({
+            "NEO4J_HOME": str(NEO4J_HOME),
+            "NEO4J_CONF": str(NEO4J_HOME / "conf"),
+            "JAVA_HOME": os.environ.get("JAVA_HOME", "/usr/lib/jvm/java-17-openjdk-amd64"),
+        }),
+    )
+
+    if not wait_for_port(NEO4J_BOLT_PORT, BOLT_WAIT_SECONDS):
+        log(
+            "ERROR",
+            "supervisor",
+            f"Neo4j did not open 127.0.0.1:{NEO4J_BOLT_PORT} within {BOLT_WAIT_SECONDS}s; "
+            "see the neo4j lines above for the cause",
+        )
+        stop(graph, "neo4j", NEO4J_TERM_GRACE)
+        return 1
+
+    log("INFO", "neo4j", f"bolt is listening on {NEO4J_BOLT_PORT}")
+
+    if _shutting_down:
+        stop(graph, "neo4j", NEO4J_TERM_GRACE)
+        return 0
+
+    if not migrate():
+        stop(graph, "neo4j", NEO4J_TERM_GRACE)
+        return 1
+
+    log(
+        "WARN",
+        "django",
+        "runserver is a local-demo server only; replace it before any hosted use (C-456/OPEN-028)",
+    )
+    web = start(django_command(port), "django", cwd="/app")
+
+    last_tick = time.monotonic()
+    while True:
+        if _shutting_down:
+            stop(web, "django", DJANGO_TERM_GRACE)
+            stop(graph, "neo4j", NEO4J_TERM_GRACE)
+            log("INFO", "supervisor", "clean shutdown")
+            return 0
+
+        web_code = web.poll()
+        if web_code is not None:
+            log("ERROR", "django", f"exited with code {web_code}; stopping the container")
+            stop(graph, "neo4j", NEO4J_TERM_GRACE)
+            return web_code or 1
+
+        graph_code = graph.poll()
+        if graph_code is not None:
+            log("ERROR", "neo4j", f"exited with code {graph_code}; stopping the container")
+            stop(web, "django", DJANGO_TERM_GRACE)
+            return 1
+
+        if time.monotonic() - last_tick >= IDLE_TICK_SECONDS:
+            purge_expired_archives()
+            last_tick = time.monotonic()
+
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:                   # pragma: no cover
+        sys.exit(0)

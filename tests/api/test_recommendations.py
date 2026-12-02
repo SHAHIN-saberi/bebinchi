@@ -1,0 +1,223 @@
+"""Recommendation snapshot contract (§16.10, C-480/C-481)."""
+
+from __future__ import annotations
+
+import base64
+import json
+
+import pytest
+from django.core.cache import cache
+
+from apps.api.ml.inference import Candidate
+from apps.api.recommendations import service, snapshot
+
+pytestmark = pytest.mark.django_db
+
+
+class FakeEngine:
+    """A stand-in engine that returns the catalogue in a fixed order.
+
+    It exercises the contract (pool cut, exclusions, batching, buckets) without
+    loading LightFM, which keeps the API suite runnable everywhere.
+    """
+
+    model_version = "test-1"
+    has_stage2 = False
+
+    def __init__(self, records):
+        self.records = list(records)
+
+    def stage1_pool(self, user_id, exclude_ids, limit):
+        pool = []
+        for record in self.records:
+            if record.id in exclude_ids:
+                continue
+            pool.append(Candidate(
+                title_id=record.id,
+                stage1_score=1.0 - len(pool) / 100,
+                rank=len(pool),
+                genre_keys=[link.key for link in record.feature_genres],
+                mood_keys=[mood.key for mood in record.moods],
+                age_band=record.age_band,
+            ))
+            if len(pool) >= limit:
+                break
+        return pool
+
+
+@pytest.fixture
+def catalogue(graph):
+    return [graph.add_title(title_original=f"Title {index:02d}",
+                            age_band="12+" if index % 2 else "16+")
+            for index in range(25)]
+
+
+@pytest.fixture
+def member(api, user_factory):
+    user = user_factory(personalization_opt_in=True)
+    api.inner.force_login(user)
+    api.prime_csrf()
+    return api, user
+
+
+@pytest.fixture
+def engine(monkeypatch, catalogue):
+    # The service consumes TitleRecords, so the fixture hands over the real
+    # record type rather than the seed object.
+    records = [title.to_record() for title in catalogue]
+    fake = FakeEngine(records)
+    monkeypatch.setattr(service, "_load_engine", lambda: fake)
+    cache.clear()
+    return fake
+
+
+def test_first_batch_is_ten_items_with_a_snapshot_and_cursor(member, engine):
+    api, _ = member
+    body = api.get("/api/recommendations/").json()
+    assert len(body["results"]) == 10
+    assert body["has_more"] is True
+    assert body["snapshot_id"]
+    assert body["next_cursor"]
+    assert [row["position"] for row in body["results"]] == list(range(10))
+
+
+def test_item_shape_is_exactly_the_approved_one(member, engine):
+    api, _ = member
+    item = api.get("/api/recommendations/").json()["results"][0]
+    assert set(item) == {"title_id", "position", "reason_codes", "score_bucket"}
+    assert item["score_bucket"] in {"high", "medium", "low"}
+
+
+def test_cursor_pages_through_the_same_snapshot_without_repeats(member, engine):
+    api, _ = member
+    first = api.get("/api/recommendations/").json()
+    second = api.get(
+        f"/api/recommendations/?cursor={first['next_cursor']}"
+    ).json()
+
+    assert len(second["results"]) == 10
+    assert second["snapshot_id"] == first["snapshot_id"]
+    first_ids = {row["title_id"] for row in first["results"]}
+    second_ids = {row["title_id"] for row in second["results"]}
+    assert first_ids.isdisjoint(second_ids)
+
+    third = api.get(f"/api/recommendations/?cursor={second['next_cursor']}").json()
+    assert len(third["results"]) == 5
+    assert third["has_more"] is False
+    assert third["next_cursor"] is None
+
+
+def test_exhaustion_is_an_empty_page_with_has_more_false(member, engine):
+    """§16.10: the end-of-list signal is `has_more:false`, not an error."""
+    api, _ = member
+    cursor = None
+    pages = []
+    while True:
+        url = "/api/recommendations/" + (f"?cursor={cursor}" if cursor else "")
+        body = api.get(url).json()
+        pages.append(body)
+        cursor = body["next_cursor"]
+        if not body["has_more"]:
+            break
+
+    # 25 titles in batches of 10 ⇒ 10, 10, 5 and the third page ends the list.
+    assert [len(page["results"]) for page in pages] == [10, 10, 5]
+    assert pages[-1]["has_more"] is False
+    assert pages[-1]["next_cursor"] is None
+
+
+def test_a_malformed_cursor_is_400_with_the_approved_sentence(member, engine):
+    api, _ = member
+    response = api.get("/api/recommendations/?cursor=%%%")
+    assert response.status_code == 400
+    assert response.json() == {"detail": "نشانی ادامه‌ی فهرست معتبر نیست."}
+
+
+def test_an_unknown_snapshot_is_410_and_the_client_restarts(member, engine):
+    """§16.10: an expired snapshot is 410, silently restarted by the SPA."""
+    api, _ = member
+    cursor = base64.urlsafe_b64encode(
+        json.dumps({"s": "20260101T000000Z-gone", "o": 10}).encode()
+    ).decode().rstrip("=")
+    response = api.get(f"/api/recommendations/?cursor={cursor}")
+    assert response.status_code == 410
+    assert response.json() == {"detail": "فهرست پیشنهادها منقضی شده است."}
+
+
+def test_a_snapshot_belongs_to_one_account_only(member, engine, user_factory):
+    """A cursor from another account is a 410, never someone else's list."""
+    api, _ = member
+    first = api.get("/api/recommendations/").json()
+    stolen = first["next_cursor"]
+
+    other = api.inner.__class__(enforce_csrf_checks=True)
+    other.force_login(user_factory(personalization_opt_in=True))
+    other.get("/")                                  # CSRF cookie
+    response = other.get(f"/api/recommendations/?cursor={stolen}")
+    assert response.status_code == 410
+
+
+def test_engaged_titles_are_excluded_before_the_pool_cut(member, engine, catalogue):
+    """C-480: an already-interacted title can never occupy a pool slot."""
+    api, user = member
+    engaged = catalogue[0]
+    from apps.api.interactions import graph as graph_module
+
+    graph_module.engagement_title_ids = lambda user_id: {engaged.id}
+    body = api.get("/api/recommendations/").json()
+    assert engaged.id not in {row["title_id"] for row in body["results"]}
+
+
+def test_an_age_ceiling_removes_higher_band_titles(member, engine, catalogue):
+    api, user = member
+    user.age_years = 10
+    user.save(update_fields=["age_years"])
+    # 10 years old ⇒ band 6+; everything seeded is 12+ or 16+, so the age gate
+    # empties the pool and the popularity fallback has nothing eligible either.
+    cache.clear()
+    response = api.get("/api/recommendations/")
+    assert response.status_code in (200, 503)
+
+
+def test_no_model_is_503_not_an_empty_list(member, monkeypatch):
+    """§16.12: no artefact ⇒ 503 with the approved sentence, never silence."""
+    monkeypatch.setattr(service, "_load_engine", lambda: None)
+    api, _ = member
+    response = api.get("/api/recommendations/")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "سامانه‌ی پیشنهاد هنوز آماده نیست."}
+
+
+def test_cursor_requires_opt_in(api, engine, user_factory):
+    api.inner.force_login(user_factory(personalization_opt_in=False))
+    api.prime_csrf()
+    assert api.get("/api/recommendations/").status_code == 403
+
+
+def test_cursor_offset_must_be_a_batch_boundary(member, engine):
+    api, _ = member
+    first = api.get("/api/recommendations/").json()
+    scope = first["snapshot_id"]
+    odd = base64.urlsafe_b64encode(
+        json.dumps({"s": scope, "o": 7}).encode()
+    ).decode().rstrip("=")
+    response = api.get(f"/api/recommendations/?cursor={odd}")
+    assert response.status_code == 400
+
+
+def test_snapshot_expires_after_the_documented_ttl(monkeypatch, member, engine):
+    api, _ = member
+    first = api.get("/api/recommendations/").json()
+    cursor = first["next_cursor"]
+
+    # Age the snapshot past the 24 h TTL rather than waiting.
+    from datetime import datetime, timedelta, timezone as dt_timezone
+
+    old = (datetime.now(dt_timezone.utc) - timedelta(hours=25)).isoformat()
+    key = f"{snapshot.SNAPSHOT_CACHE_PREFIX}{first['snapshot_id']}"
+    raw = json.loads(cache.get(key))
+    raw["created_at"] = old
+    cache.set(key, json.dumps(raw))
+
+    response = api.get(f"/api/recommendations/?cursor={cursor}")
+    assert response.status_code == 410

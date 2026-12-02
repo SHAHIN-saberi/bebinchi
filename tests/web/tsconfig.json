@@ -1,0 +1,31 @@
+{
+  // The web suites live outside `apps/web`, so a bare `react` import would be
+  // resolved by walking up from `tests/web/` — where there is no
+  // `node_modules`. This config reuses the app's compiler options and points
+  // every bare specifier at the app's installed dependencies, so the tests are
+  // type-checked against exactly the versions the bundle is built with.
+  //
+  //   cd apps/web && npx tsc -p ../../tests/web/tsconfig.json
+  "extends": "../../apps/web/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // Type-check only the pure-logic layer. The component layer runs through
+    // `tsx`, whose classic JSX transform reads a different binding than the
+    // app's automatic runtime; a single config cannot describe both, so the
+    // component suites are covered by the runner (they fail loudly at import
+    // time if a binding is missing) rather than by a contradictory tsc pass.
+    "noUnusedLocals": false,
+    // The suite never imports `import.meta.env`; dropping the Vite client
+    // types keeps the config resolvable from this directory.
+    "types": ["node"],
+    "typeRoots": ["../../apps/web/node_modules/@types"],
+    "paths": {
+      "react": ["../../apps/web/node_modules/@types/react"],
+      "react/*": ["../../apps/web/node_modules/@types/react/*"],
+      "react-dom/*": ["../../apps/web/node_modules/@types/react-dom/*"],
+      "@testing-library/*": ["../../apps/web/node_modules/@testing-library/*"],
+      "jsdom": ["../../apps/web/node_modules/@types/jsdom"]
+    }
+  },
+  "include": ["./unit/**/*.ts"]
+}

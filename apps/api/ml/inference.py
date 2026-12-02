@@ -1,0 +1,85 @@
+"""Inference facade used by the recommendations app (§16.12).
+
+The API must never import LightFM or a graph model *at module import time*:
+a deployment without artefacts has to serve the catalogue, comments, and
+account routes normally and degrade only the recommendation endpoint to 503.
+So this module defines the contract and loads the real implementation lazily
+from `models/` (git-ignored artefacts plus a registry JSON).
+
+Contract:
+
+* `stage1_pool(user_id, exclude_ids, limit)` → ordered candidates with
+  `title_id`, `stage1_score`, `rank`, `genre_keys`, `mood_keys`, `age_band`;
+* `rerank(user_id, candidates)` → the same candidates with `probability`;
+* `has_stage2` says whether the cascade can run at all;
+* `model_version` is written into every snapshot so a served list can be
+  traced back to the artefact that produced it.
+
+When no artefact exists, `load_engine()` raises `FileNotFoundError` and the
+service turns that into the approved 503 with its Persian message.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+from django.conf import settings
+
+logger = logging.getLogger("bbchi")
+
+MODELS_DIR = Path(settings.BASE_DIR) / "models"
+REGISTRY_NAME = "registry.json"
+
+
+@dataclass(slots=True)
+class Candidate:
+    title_id: str
+    stage1_score: float
+    rank: int
+    genre_keys: list[str]
+    mood_keys: list[str]
+    age_band: str | None
+    gcn_affinity: float = 0.0
+    probability: float | None = None
+
+
+class Engine:
+    """Thin wrapper over the trained artefacts; no training code runs here."""
+
+    def __init__(self, registry: dict):
+        self.registry = registry
+        self.model_version: str = registry["model_version"]
+        self.has_stage2: bool = bool(registry.get("stage2"))
+
+    def stage1_pool(self, user_id: str, exclude_ids: set[str],
+                    limit: int) -> list[Candidate]:
+        raise NotImplementedError
+
+    def rerank(self, user_id: str, candidates: list[Candidate]) -> list[Candidate]:
+        raise NotImplementedError
+
+
+def registry_path() -> Path:
+    return MODELS_DIR / REGISTRY_NAME
+
+
+def load_engine() -> Engine:
+    """Load the registered bundle, or raise `FileNotFoundError`.
+
+    The registry is deliberately a small JSON file with an explicit
+    `model_version`, so an operator can tell from one `cat` which models are
+    live and when they were trained.
+    """
+    path = registry_path()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    registry = json.loads(path.read_text(encoding="utf-8"))
+    if not registry.get("model_version"):
+        raise FileNotFoundError(path)
+
+    from .runtime import TrainedEngine
+
+    return TrainedEngine(registry)

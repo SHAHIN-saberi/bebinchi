@@ -1,0 +1,72 @@
+"""Stage-2 cascade head: four features, one logistic probability (§16.12).
+
+Feature contract, exactly as trained:
+
+* `gcn_affinity`  — dot product of final embeddings, min–max normalised
+  inside the pool;
+* `stage1_norm`   — the stage-1 score, min–max normalised inside the pool;
+* `genre_overlap` — Jaccard between the user's positively-rated genre set and
+  the title's;
+* `mood_alignment`— `1 − mean |Δ|` over shared moods, `0` when none are shared.
+
+The final order is `p` descending, then `stage1_rank` ascending, then
+`title_id` ascending. That last tie-break is what makes two identical runs
+produce identical lists, which the reproducibility requirement depends on.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Iterable
+
+from .inference import Candidate
+
+
+def _min_max(values: list[float]) -> list[float]:
+    if not values:
+        return []
+    low, high = min(values), max(values)
+    if math.isclose(low, high):
+        return [0.5 for _ in values]        # neutral, not 1.0 or 0.0
+    return [(value - low) / (high - low) for value in values]
+
+
+def jaccard(left: Iterable[str], right: Iterable[str]) -> float:
+    a, b = set(left), set(right)
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def mood_alignment(user_moods: dict[str, int], title_moods: dict[str, int]) -> float:
+    shared = set(user_moods) & set(title_moods)
+    if not shared:
+        return 0.0
+    mean_delta = sum(abs(user_moods[key] - title_moods[key]) for key in shared) / len(shared)
+    return max(0.0, 1.0 - mean_delta / 10.0)
+
+
+def rerank_candidates(head, user_id: str, candidates: list[Candidate],
+                      user_genres: Iterable[str] = (),
+                      user_moods: dict[str, int] | None = None) -> list[Candidate]:
+    """Apply the fitted five-parameter head and sort deterministically."""
+    user_moods = user_moods or {}
+    if not candidates:
+        return []
+
+    normalised_affinity = _min_max([float(c.gcn_affinity) for c in candidates])
+    normalised_stage1 = _min_max([candidate.stage1_score for candidate in candidates])
+
+    for index, candidate in enumerate(candidates):
+        features = [
+            normalised_affinity[index],
+            normalised_stage1[index],
+            jaccard(user_genres, candidate.genre_keys),
+            mood_alignment(user_moods, {key: 5 for key in candidate.mood_keys}),
+        ]
+        candidate.probability = float(head.predict_proba([features])[0][1])
+
+    return sorted(
+        candidates,
+        key=lambda c: (-(c.probability or 0.0), c.rank, c.title_id),
+    )

@@ -1,0 +1,13 @@
+# Runtime dependencies — fully pinned (C-128/C-132/C-133).
+# Versions are the approved §8.3 set; nothing here is resolved at build time.
+Django==5.2.18
+djangorestframework==3.18.3
+whitenoise==6.12.0
+neo4j==6.4.1
+numpy==2.5.4
+scipy==1.18.1
+scikit-learn==1.9.1
+requests==2.34.2
+# lightfm==1.17 is built from the pinned upstream commit in the pybuild stage
+# (C-130/C-182) and installed from the resulting wheel, so it is not listed
+# here: a bare `pip install lightfm` would fetch a different artefact.

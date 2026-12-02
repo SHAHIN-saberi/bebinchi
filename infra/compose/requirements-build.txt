@@ -1,0 +1,4 @@
+# Build-only toolchain for lightfm 1.17 (C-130). Never installed at runtime.
+Cython==0.29.37
+setuptools==84.2.1
+wheel==0.46.3

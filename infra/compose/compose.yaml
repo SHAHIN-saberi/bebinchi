@@ -1,0 +1,49 @@
+# Local Docker Compose for V1 (§16.3, C-386/C-456).
+#
+#   cp .env.example .env                     # fill the two required secrets
+#   docker compose -f infra/compose/compose.yaml up -d --build
+#   ./scripts/dev_up.sh                      # or the guided first run
+#
+# One service, one published port, no secret in this file: everything arrives
+# through `.env`, which is git-ignored.
+
+name: bbchi
+
+services:
+  app:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile
+    image: bbchi:0.1.0
+    env_file:
+      - ../../.env
+    environment:
+      # Container paths are fixed; the host sees only the named volumes.
+      BBCHI_DATA_ROOT: /var/lib/bbchi
+      BBCHI_MAINTENANCE_FILE: /var/lib/bbchi/maintenance.flag
+      BBCHI_ARCHIVE_DIR: /var/lib/bbchi/archives
+      BBCHI_SQLITE_PATH: /var/lib/bbchi/db/db.sqlite3
+      BBCHI_PHOTO_DIR: /var/lib/bbchi/profile-photos
+      BBCHI_NEO4J_URI: bolt://127.0.0.1:7687
+    ports:
+      # The only published port. Neo4j is not mapped; its Bolt connector binds
+      # 127.0.0.1 inside the container (§16.3).
+      - "${APP_PORT:-8000}:${APP_PORT:-8000}"
+    volumes:
+      - bbchi_neo4j_data:/var/lib/bbchi/neo4j/data
+      - bbchi_sqlite:/var/lib/bbchi/db
+      - bbchi_profile_photos:/var/lib/bbchi/profile-photos
+      # archives/ deliberately has no volume: it is 1-hour staging (C-438).
+    restart: unless-stopped
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "python", "infra/runtime/healthcheck.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  bbchi_neo4j_data:
+  bbchi_sqlite:
+  bbchi_profile_photos:

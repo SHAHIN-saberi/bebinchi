@@ -1,0 +1,141 @@
+"""Ranking service: stage 1 → cascade → snapshot (§16.12, C-478–C-481).
+
+This module is the only place the API talks to the model artefacts. Three
+degradation states, in order:
+
+1. **both stages available** — cascade order, `reason_codes` from features;
+2. **stage 2 missing** — stage-1 order, `reason_codes: ["stage1_only"]`;
+3. **no model at all** — 503, never an empty list that looks like "no
+   recommendations for you".
+
+A zero-event user gets popularity order with `reason_codes: ["popular"]`.
+No human-readable reason text is generated here: `reason_codes` are stable
+machine codes and the SPA maps them to the approved Persian phrases.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from django.conf import settings
+
+from apps.api.catalog import repository
+from apps.api.catalog.taxonomy.age import band_for_age
+from apps.api.interactions import graph
+
+from .snapshot import (
+    RecommendationItem,
+    age_gate,
+    recent_title_ids,
+)
+
+logger = logging.getLogger("bbchi")
+
+POPULARITY_CODE = "popular"
+STAGE1_ONLY_CODE = "stage1_only"
+MAX_REASON_CODES = 3
+
+
+class RecommenderNotReady(RuntimeError):
+    """No model artefact is available; the view returns 503."""
+
+
+def _reason_codes(genres: list[str], moods: list[str]) -> list[str]:
+    """Stable codes: `genre:<key>` and `mood:<key>`, capped at three."""
+    codes = [f"genre:{key}" for key in genres] + [f"mood:{key}" for key in moods]
+    return codes[:MAX_REASON_CODES]
+
+
+def catalogue_popularity(limit: int) -> list[str]:
+    """Popularity fallback: the approved catalogue sort, not a invented score."""
+    records = repository.list_titles({}, sort="title", skip=0, limit=limit)
+    return [record.id for record in records]
+
+
+def build_for_user(user) -> tuple[list[RecommendationItem], str, str | None]:
+    """Return `(items, model_version, fallback_kind)` for a fresh snapshot.
+
+    Exclusions happen **before** the pool cut, so an ineligible title can
+    never occupy a slot in the top 200 (C-480).
+    """
+    # `_load_engine` is the only sanctioned entry point: it maps a missing
+    # artefact to `None`, which becomes the approved 503. Calling the ML
+    # loader directly would leak a `FileNotFoundError` as a 500.
+    engine = _load_engine()
+    if engine is None:
+        raise RecommenderNotReady("no model artefact")
+
+    excluded = graph.engagement_title_ids(str(user.id))
+    excluded |= recent_title_ids(str(user.id))
+    allow_band = age_gate(band_for_age(user.age_years))
+
+    pool = engine.stage1_pool(
+        user_id=str(user.id),
+        exclude_ids=excluded,
+        limit=settings.RECOMMENDATION_MAX_TITLES,
+    )
+    pool = [candidate for candidate in pool if allow_band(candidate.age_band)]
+
+    if not pool:
+        # A brand-new account: the popularity fallback still respects the age
+        # gate, so a toddler's account never receives an 18+ title.
+        popular = [
+            title_id for title_id in catalogue_popularity(50)
+            if title_id not in excluded
+        ]
+        records = repository.titles_by_ids(popular)
+        filtered = [
+            title_id for title_id in popular
+            if allow_band(records[title_id].age_band if title_id in records else None)
+        ]
+        items = [
+            RecommendationItem(
+                title_id=title_id,
+                score=0.0,
+                reason_codes=[POPULARITY_CODE],
+                stage1_rank=rank,
+            )
+            for rank, title_id in enumerate(filtered)
+        ]
+        return items, engine.model_version, "popular"
+
+    if not engine.has_stage2:
+        items = [
+            RecommendationItem(
+                title_id=candidate.title_id,
+                score=candidate.stage1_score,
+                reason_codes=[STAGE1_ONLY_CODE] + _reason_codes(
+                    candidate.genre_keys, candidate.mood_keys
+                )[:2],
+                stage1_rank=candidate.rank,
+            )
+            for candidate in pool
+        ]
+        return items, engine.model_version, "stage1_only"
+
+    ranked = engine.rerank(user_id=str(user.id), candidates=pool)
+    items = [
+        RecommendationItem(
+            title_id=item.title_id,
+            score=item.probability,
+            reason_codes=_reason_codes(item.genre_keys, item.mood_keys),
+            stage1_rank=item.stage1_rank,
+        )
+        for item in ranked
+    ]
+    return items, engine.model_version, None
+
+
+def _load_engine():
+    """Load the model bundle once per process.
+
+    Imported lazily so a missing LightFM/torch install degrades to a 503
+    instead of breaking every other endpoint at import time.
+    """
+    from apps.api.ml.inference import load_engine
+
+    try:
+        return load_engine()
+    except FileNotFoundError:
+        logger.warning("recommender_disabled_no_artefact")
+        return None

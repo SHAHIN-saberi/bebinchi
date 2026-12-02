@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+/* Self-hosted Vazirmatn: served from /fonts, so `font-src 'self'` holds. */
+@import "../public/fonts/vazirmatn.css";
+
+@theme {
+  --font-sans: "Vazirmatn Variable", system-ui, sans-serif;
+
+  /* Measured pairs from §16.11: body 17.85:1, link/focus 6.70:1.
+     The age badge keeps the approved #A16207 outline (4.47:1 on #F3F4F6)
+     and #78350F text (8.15:1) — see C-495. */
+  --color-ink: #111827;
+  --color-ink-muted: #4b5563;
+  --color-link: #1d4ed8;
+  --color-surface: #ffffff;
+  --color-surface-alt: #f9fafb;
+  --color-border: #d1d5db;
+  --color-badge-fill: #f3f4f6;
+  --color-badge-outline: #a16207;
+  --color-badge-text: #78350f;
+  --color-danger: #b91c1c;
+}
+
+html {
+  /* RTL is structural, not a class: the document is dir="rtl". */
+  font-family: var(--font-sans);
+  color: var(--color-ink);
+  background: var(--color-surface);
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  line-height: 1.7;
+  font-size: 1rem;
+}
+
+/* A single visible focus treatment for every interactive element (§16.11). */
+:where(a, button, input, textarea, select, [tabindex]):focus-visible {
+  outline: 3px solid var(--color-link);
+  outline-offset: 2px;
+  border-radius: 0.25rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+  }
+}
