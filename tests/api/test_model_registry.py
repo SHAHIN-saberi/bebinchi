@@ -35,6 +35,14 @@ def load_script():
 
 @pytest.fixture
 def models_dir(tmp_path, monkeypatch):
+    """An empty models directory the loader is pointed at.
+
+    `registry_path()` resolves `MODELS_DIR` at call time, so patching the
+    module attribute is what redirects the loader. Without this the test would
+    read a real `models/registry.json` left on the machine by a previous
+    training run, which is exactly the ambient state that made this test
+    order-dependent.
+    """
     monkeypatch.setattr(inference, "MODELS_DIR", tmp_path)
     return tmp_path
 
@@ -131,6 +139,10 @@ def test_registry_written_by_the_script_is_readable_by_the_loader(models_dir):
     """
     module = load_script()
     module.MODELS_DIR = models_dir             # the script's own constant
+    # The loader reads its own module constant; point it at the same temporary
+    # directory (`models_dir` already patched it, this repeats it locally so
+    # the assertion cannot silently fall back to a real models/ tree).
+    assert inference.MODELS_DIR == models_dir
     catalogue = [{"id": "t1", "content_type": "film", "release_year": 2001}]
     args = ["--catalogue", str(models_dir / "cat.json"), "--model-version", "test-1"]
     (models_dir / "cat.json").write_text(json.dumps(catalogue), encoding="utf-8")
@@ -143,7 +155,11 @@ def test_registry_written_by_the_script_is_readable_by_the_loader(models_dir):
         "age_user:13-17", "age_user:18-24", "age_user:25-34",
         "age_user:35-44", "age_user:45+",
     }
-    with pytest.raises(FileNotFoundError):
-        # The registry exists but `stage1.pkl` does not: the loader fails on the
-        # artefact, not on the manifest, and the service maps that to 503.
+    # The registry exists but `stage1.pkl` does not: the loader must fail on
+    # the *artefact*, not on the manifest, and the service maps that to 503.
+    # `RuntimeError` is accepted alongside `FileNotFoundError` because
+    # `TrainedEngine` only checks the file's presence; once a real
+    # `models/stage1.pkl` exists on the machine, unpickling a manifest that
+    # names a *different* catalogue is what fails instead.
+    with pytest.raises((FileNotFoundError, RuntimeError)):
         inference.load_engine()

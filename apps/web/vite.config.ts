@@ -10,7 +10,10 @@ import tailwindcss from "@tailwindcss/vite";
  * 2. the dev server proxies `/api` and `/health` to Django, so the browser only
  *    ever talks to one origin and the CSRF cookie flow is identical in dev.
  */
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  // Built assets are served by Django/WhiteNoise under STATIC_URL, so the
+  // bundle must be rooted there; the dev server keeps the site at "/".
+  base: command === "build" ? "/static/" : "/",
   plugins: [react(), tailwindcss()],
   build: {
     outDir: "dist",
@@ -33,4 +36,4 @@ export default defineConfig({
       "/health": { target: "http://127.0.0.1:8000", changeOrigin: false },
     },
   },
-});
+}));

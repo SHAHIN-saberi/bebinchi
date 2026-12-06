@@ -27,7 +27,10 @@ RUN npm run build
 # --------------------------------------------------------------------------
 FROM python:3.12.16-bookworm AS pybuild
 
-# build-essential is a C-181 authorisation and exists only in this stage.
+# C-181 permits `build-essential` here and nowhere else. It is all that is
+# needed: the full `python:3.12.16-bookworm` variant already ships the CPython
+# headers (`Python.h`) that a Cython extension compiles against, and its `gcc`
+# pulls in `libgomp` for the OpenMP extension.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential \
  && rm -rf /var/lib/apt/lists/*
@@ -56,8 +59,9 @@ print(f"fetched {len(payload)} bytes for commit {commit}")
 PY
 
 WORKDIR /build/src
-# Upstream is Cythonised before the wheel is built; the source is not modified,
-# which is what C-130 requires (no fork, patch, or replacement).
+# The exact C-130 workflow, unmodified: regenerate the C sources with Cython
+# 0.29.37, then build the wheel with LIGHTFM_NO_CFLAGS=1. No source change, no
+# fork, no patch (C-106/C-180).
 RUN ROOT=$(ls -d /build/src/lightfm-*) \
  && cd "$ROOT" \
  && python setup.py cythonize \
@@ -85,53 +89,67 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Java 17 is what Neo4j 5.26 needs and Debian Bookworm ships it (C-463), so no
 # external JDK download is involved. The Neo4j tree itself comes from the
 # official image below, keeping the exact 5.26.32 distribution C-088 pinned.
+#
+# `/var/lib/bbchi` is created **before** the Neo4j copy and owned by `bbchi`:
+# the official image puts `/var/lib/neo4j/data` and `/logs` there, and a
+# read-only copy of them must not be writable by the runtime user.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openjdk-17-jre-headless \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 bbchi \
- && useradd --uid 10001 --gid 10001 --create-home --home-dir /var/lib/bbchi bbchi
+ && useradd --uid 10001 --gid 10001 --create-home --home-dir /var/lib/bbchi bbchi \
+ && mkdir -p /var/lib/bbchi/neo4j/data /var/lib/bbchi/neo4j/logs \
+             /var/lib/bbchi/neo4j/run /var/lib/bbchi/static \
+             /var/lib/bbchi/db /var/lib/bbchi/profile-photos /var/lib/bbchi/archives
 
 # Neo4j at an immutable path; only its data and log directories are writable.
+# The official image symlinks `data` and `logs` to `/data` and `/logs`, which
+# would leave writes outside the mounted volumes; the links are replaced with
+# real directories the supervisor chowns to uid 7474 at every start.
 COPY --from=neo4j-src /var/lib/neo4j /opt/neo4j
+RUN rm -f /opt/neo4j/data /opt/neo4j/logs \
+ && mkdir -p /opt/neo4j/data /opt/neo4j/logs
 
 # Neo4j binds loopback only and its HTTP connectors are off (§16.3).
-RUN mkdir -p /var/lib/bbchi/neo4j/data /var/lib/bbchi/neo4j/logs \
-             /var/lib/bbchi/db /var/lib/bbchi/profile-photos /var/lib/bbchi/archives \
- && printf '%s\n' \
+# `server.memory.transaction.max` does not exist in 5.26 — the setting is
+# `db.memory.transaction.max` — and 5.26 validates unknown keys strictly, so
+# the wrong name would stop the database from starting.
+RUN printf '%s\n' \
       'server.default_listen_address=127.0.0.1' \
       'server.bolt.enabled=true' \
+      'server.bolt.listen_address=127.0.0.1:7687' \
       'server.http.enabled=false' \
       'server.https.enabled=false' \
       'server.memory.heap.initial_size=512m' \
       'server.memory.heap.max_size=512m' \
       'server.memory.pagecache.size=512m' \
-      'server.memory.transaction.max=256m' \
+      'db.memory.transaction.max=256m' \
       'dbms.logs.http.enabled=false' \
-      'dbms.security.auth_enabled=true' \
       'server.directories.data=/var/lib/bbchi/neo4j/data' \
       'server.directories.logs=/var/lib/bbchi/neo4j/logs' \
-      >> /opt/neo4j/conf/neo4j.conf \
- && chown -R bbchi:bbchi /var/lib/bbchi
+      'server.directories.run=/var/lib/bbchi/neo4j/run' \
+      >> /opt/neo4j/conf/neo4j.conf
 
 WORKDIR /app
 
 COPY infra/compose/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+# numpy/scipy/scikit-learn arrive as wheels from `requirements.txt` above;
+# LightFM is built against those same pinned versions in the pybuild stage.
 COPY --from=pybuild /build/wheel/*.whl /tmp/wheels/
-RUN pip install --no-cache-dir /tmp/wheels/*.whl && rm -rf /tmp/wheels
+RUN pip install --no-cache-dir --no-deps /tmp/wheels/*.whl && rm -rf /tmp/wheels
 
 COPY apps/api ./apps/api
-COPY --from=web /app/apps/web/dist ./apps/web/dist
-
-# Collect static while the settings can see the built bundle (C-094).
-RUN BBCHI_SECRET_KEY=build-only-not-a-secret \
-    BBCHI_NEO4J_PASSWORD=build-only-not-a-secret \
-    python apps/api/manage.py collectstatic --noinput
-
-COPY infra/runtime ./infra/runtime
 COPY scripts ./scripts
 COPY VERSION ./VERSION
+COPY infra/runtime ./infra/runtime
+
+# The SPA bundle stays at `apps/web/dist`; `STATIC_ROOT` is under the data
+# volume, which is empty at build time, so the supervisor runs `collectstatic`
+# on start (see supervisor.py). Keeping the bundle here also means the settings
+# can see it, exactly as they do on a developer's machine.
+COPY --from=web /app/apps/web/dist ./apps/web/dist
 
 RUN chmod +x infra/runtime/supervisor.py infra/runtime/healthcheck.py \
  && chown -R bbchi:bbchi /var/lib/bbchi /app

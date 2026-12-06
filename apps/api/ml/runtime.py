@@ -19,7 +19,13 @@ from pathlib import Path
 
 from django.conf import settings
 
-from .inference import MODELS_DIR, Candidate, Engine
+# `MODELS_DIR` is imported as a *module reference*, not a copied value: the
+# loader resolves it at load time, so tests (and a relocated models directory)
+# that rebind `inference.MODELS_DIR` actually take effect. A `from ... import
+# MODELS_DIR` here would freeze the path at import time and silently read the
+# original directory.
+from . import inference as _inference
+from .inference import Candidate, Engine
 
 logger = logging.getLogger("bbchi")
 
@@ -68,7 +74,7 @@ class TrainedEngine(Engine):
 
     @staticmethod
     def _load_pickle(relative: str):
-        path = MODELS_DIR / relative
+        path = _inference.MODELS_DIR / relative
         if not path.is_file():
             raise FileNotFoundError(path)
         with path.open("rb") as handle:
@@ -81,10 +87,23 @@ class TrainedEngine(Engine):
 
         from apps.api.catalog import repository
 
-        user_features = self._user_feature_matrix([user_id])
+        from scipy import sparse
+
+        # `LightFM.predict` scores **pairs**, not a user against many items: the
+        # i-th output is `(user_ids[i], item_ids[i])`, and the two arrays must
+        # be the same length. Passing one user id with the whole catalogue is a
+        # `ValueError` ("Expected the number of user IDs (1) to equal the
+        # number of item IDs (N)"). So the single user's feature row is tiled
+        # once per catalogue item and every pair names that same user — which
+        # is exactly the shape the model documents for "score many items".
+        count = len(self._catalogue)
+        one_row = self._user_feature_matrix([user_id])
+        user_features = sparse.csr_matrix(
+            np.tile(np.asarray(one_row.todense()), (count, 1))
+        )
         scores = self._stage1.predict(  # type: ignore[attr-defined]
-            user_ids=np.zeros(1, dtype=np.int32),
-            item_ids=np.arange(len(self._catalogue), dtype=np.int32),
+            user_ids=np.zeros(count, dtype=np.int32),
+            item_ids=np.arange(count, dtype=np.int32),
             user_features=user_features,
             item_features=self._stage1.item_features_matrix,  # type: ignore[attr-defined]
         )

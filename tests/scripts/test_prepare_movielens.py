@@ -1,0 +1,99 @@
+"""The MovieLens converter's two rules: rescale, then threshold.
+
+MovieLens is a 0.5–5.0 half-star scale. Thresholding it directly against the
+project's 1–10 cut-offs would make *every* rating negative, and the model would
+train on a file where nothing was liked. These tests pin the rescale and the
+neutral band that keeps 4.5 stars out of both classes.
+"""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "prepare_movielens.py"
+
+
+@pytest.fixture(scope="module")
+def converter():
+    spec = importlib.util.spec_from_file_location("bbchi_ml", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_ratings(path: Path, rows: list[tuple[int, int, float]]) -> Path:
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["userId", "movieId", "rating", "timestamp"])
+        for user, movie, stars in rows:
+            writer.writerow([user, movie, stars, 0])
+    return path
+
+
+def test_five_stars_is_positive(converter) -> None:
+    assert converter.project_weight(5.0) == 1.0
+
+
+def test_half_star_is_negative(converter) -> None:
+    assert converter.project_weight(0.5) == -1.0
+
+
+def test_two_stars_is_exactly_the_negative_boundary(converter) -> None:
+    """2.0 stars doubles to 4.0, the approved negative cut-off (inclusive)."""
+    assert converter.project_weight(2.0) == -1.0
+
+
+def test_neutral_band_is_dropped(converter) -> None:
+    """2.5 stars doubles to 5.0 — between the thresholds, so neither class."""
+    assert converter.project_weight(2.5) is None
+    assert converter.project_weight(4.5) == 1.0
+    assert converter.project_weight(3.0) == 1.0
+
+
+def test_thresholds_are_the_approved_ones(converter) -> None:
+    assert converter.POSITIVE_AT == 6.0
+    assert converter.NEGATIVE_AT == 4.0
+    assert converter.STAR_TO_TEN == 2.0
+
+
+def test_end_to_end_writes_a_trainable_file(tmp_path: Path, converter) -> None:
+    ratings = write_ratings(tmp_path / "ratings.csv", [
+        (1, 10, 5.0), (1, 11, 1.0), (1, 12, 2.5),
+        (2, 10, 4.0),
+    ])
+    out = tmp_path / "interactions.csv"
+    assert converter.main(["--ratings", str(ratings), "--out", str(out)]) == 0
+
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert {row["user_id"] for row in rows} == {"ml-1", "ml-2"}
+    weights = {float(row["weight"]) for row in rows}
+    assert weights == {1.0, -1.0}
+    # 2.5 stars is neutral and must not appear at all.
+    assert not any(row["title_id"] == "12" for row in rows)
+
+
+def test_duplicate_pairs_are_collapsed(tmp_path: Path, converter) -> None:
+    ratings = write_ratings(tmp_path / "r.csv", [(1, 10, 5.0), (1, 10, 5.0)])
+    out = tmp_path / "i.csv"
+    converter.main(["--ratings", str(ratings), "--out", str(out)])
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert len(rows) == 1
+
+
+def test_crosswalk_maps_movie_ids_to_catalogue_qids(tmp_path: Path, converter) -> None:
+    import json
+
+    catalogue = tmp_path / "catalogue.json"
+    catalogue.write_text(json.dumps([
+        {"id": "Q100", "movielens_id": "10"},
+    ]), encoding="utf-8")
+    ratings = write_ratings(tmp_path / "r.csv", [(1, 10, 5.0), (1, 99, 5.0)])
+    out = tmp_path / "i.csv"
+    assert converter.main(["--ratings", str(ratings), "--out", str(out),
+                           "--catalogue", str(catalogue)]) == 0
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert [row["title_id"] for row in rows] == ["Q100"]

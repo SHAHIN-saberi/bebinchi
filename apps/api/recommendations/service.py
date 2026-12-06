@@ -119,7 +119,12 @@ def build_for_user(user) -> tuple[list[RecommendationItem], str, str | None]:
             title_id=item.title_id,
             score=item.probability,
             reason_codes=_reason_codes(item.genre_keys, item.mood_keys),
-            stage1_rank=item.stage1_rank,
+            # `Candidate` carries `rank` (the stage-1 position); the response
+            # model calls it `stage1_rank`. Reading `item.stage1_rank` raised
+            # AttributeError on every request that reached the cascade path —
+            # which is exactly the case this branch runs, so stage 2 could
+            # never have served a single recommendation.
+            stage1_rank=item.rank,
         )
         for item in ranked
     ]

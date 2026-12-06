@@ -39,20 +39,33 @@ section 8 below — the numbers in the specification are targets, not results.
 ### Why readiness can take a while
 
 `/health/ready` is 200 only when SQLite is writable, `RETURN 1` succeeds on
-Neo4j, and the maintenance flag is absent (C-464). Neo4j on a first run has to
-initialise its store before Bolt answers, which is the 20–60 s part. The
-supervisor waits for it and only then starts Django, so a slow first boot shows
-as `not_ready` with `"reason": "graph"`, not as a crash.
+Neo4j, and the maintenance flag is absent (C-464). On a first run the
+supervisor sets the graph password, starts Neo4j, waits for Bolt, then runs
+`collectstatic` and `migrate` before starting Django. Neo4j initialising its
+store is the 20–60 s part; until Django is up there is nothing to poll, so a
+slow first boot shows as connection refused on `${APP_PORT}`, not as a crash.
+
+On a **fresh volume only**, the password is handed to
+`neo4j-admin dbms set-initial-password` as a positional argument, because
+Neo4j 5.26 has no stdin or `@file` form and explicitly disables picocli's
+`@file` expansion. The value therefore appears in that short-lived child's
+argv — visible only inside this single-user container — and every line the
+command prints is redacted by the supervisor before it is logged. That is the
+narrowest form Neo4j permits; the alternative, presigning `dbms/auth.ini`, is
+fragile because Neo4j only applies it while the system graph still has the
+default user.
 
 ### If it never becomes ready
 
 | Last log says | Meaning | What to do |
 |---|---|---|
+| `set-initial-password failed` | the value is shorter than 8 characters, or the data volume is not writable by uid 7474 | fix `.env` and `docker compose ... down -v` to start from a fresh volume |
 | `neo4j` never prints `Started` | JVM memory or volume permissions | `docker compose ... logs app`; check free RAM (512 MiB heap + 512 MiB page cache are reserved) |
 | `supervisor: neo4j exited` | Neo4j refused to start | the line above it has the reason; a corrupt store needs section 6 |
 | `migrate failed` | SQLite volume mounted read-only or full | `docker compose ... down`, check disk, start again |
 | `not_ready reason=db` but Neo4j is up | data volume permission | the runtime user is uid 10001; a volume created by another user must be recreated |
 | `address already in use` | `APP_PORT` taken | `APP_PORT=8010 ./scripts/dev_up.sh` |
+| `collectstatic failed` | the data volume is read-only or full | `docker compose ... down`, check disk, start again |
 
 ---
 
@@ -90,11 +103,11 @@ is documented in `.env.example`; the ones an operator actually touches:
 | Variable | Default | Effect |
 |---|---|---|
 | `BBCHI_SECRET_KEY` | — (required) | Django secret; changing it invalidates sessions, not password hashes |
-| `BBCHI_NEO4J_PASSWORD` | — (required) | Neo4j `neo4j` user password, re-established by the supervisor on startup |
+| `BBCHI_NEO4J_PASSWORD` | — (required) | Neo4j `neo4j` password. Applied **once**, on the first start of a fresh data volume; changing it later does not change an existing graph password |
 | `APP_PORT` | `8000` | the only published port |
 | `BBCHI_ALLOWED_HOSTS` | `*` | host header allow-list; `*` is the local demo default |
 | `BBCHI_DEBUG` | `0` | must stay `0` for the built app: `DEBUG=1` switches off the hashed-static manifest |
-| `BBCHI_WHITENOISE` | `1` in the image | serve `dist/` with the manifest storage |
+| `BBCHI_WHITENOISE` | `1` in the image | serve the collected bundle with the manifest storage. The supervisor sets it for its children, so a missing value in `.env` cannot ship an unstyled app |
 | `BBCHI_RECOMMENDER_ENABLED` | `1` | kill switch: `0` makes the recommendation route answer the approved 503 |
 | `BBCHI_ALLOW_RETENTION` | `1` | retains de-identified history after account deletion; allowed only on the local-only boundary (C-460). Set `0` to delete |
 | `BBCHI_COOKIE_SECURE`, `BBCHI_SSL_REDIRECT` | `0` | only for a future HTTPS proxy; leave `0` locally |
@@ -205,23 +218,147 @@ re-established from `.env` by the supervisor on the next start.
 
 ## 7. Training the models
 
-Training never runs inside the serving process. It is a CLI job with an
-advisory lock so two runs cannot overlap.
+Training never runs inside the serving process (C-457 rule 1). It is a
+four-step CLI job, and each step's output is the next step's input.
+
+### Quick path — prove the pipeline with sample data
+
+If you want to see the four steps work before fetching a real catalogue:
+
+```bash
+python scripts/sample_catalogue.py --out /tmp/bbchi-sample
+# then steps 1b-4 with /tmp/bbchi-sample/catalogue.json and interactions.csv
+```
+
+Twelve **invented** works with intensities set, so every feature family gets
+exercised. It exists to make the pipeline runnable and testable offline; it is
+never data.
+
+### Step 0 — get the inputs
+
+Two inputs are not in the repository, and both are deliberate:
+
+| Input | Where | Why not committed |
+|---|---|---|
+| the Wikidata seed | `datasets/raw/wikidata/catalog_seed.csv` | collected, not authored; CC0 but large |
+| interaction data | `data/raw/interactions.csv` | MovieLens's terms forbid redistribution |
+
+```bash
+# the seed, if you do not already have it (writes ~1,800 works)
+python google_drive/collect_wikidata_seed.py
+
+# interactions from MovieLens 25M (download ratings.csv from grouplens.org first)
+python scripts/prepare_movielens.py \
+  --ratings data/raw/ml-25m/ratings.csv \
+  --out data/raw/interactions.csv
+```
+
+`prepare_movielens.py` maps the 0.5–5.0 star scale onto the project's 1–10
+scale (a 5-star rating is 10/10), then applies the approved thresholds:
+**≥ 6 is positive (`1.0`)**, **≤ 4 is negative (`-1.0`)**, and the neutral
+band (4.5 stars → 9.0, and 2.5 stars → 5.0) is dropped. MovieLens ids are not
+project title ids, so without a `--catalogue` crosswalk carrying
+`movielens_id` the trainer will refuse the file rather than mis-join it.
+
+### Step 1 — catalogue
+
+```bash
+python scripts/import_catalogue.py \
+  --seed datasets/raw/wikidata/catalog_seed.csv \
+  --labels datasets/raw/wikidata/entity_labels.csv \
+  --out data/derived/catalogue.json
+```
+
+Nothing is guessed (C-468). A media type, genre, or mood label the taxonomy
+does not know is written to `data/review/catalogue_unmapped.csv` and left out
+of that title's features. Two fields stay empty on purpose: **intensity**
+(Wikidata states presence only, and C-472 makes a missing intensity produce no
+feature) and **age_band** (a rating is a review decision, not a statement).
+
+Expect the first run to produce a substantial review file — that is the
+taxonomy telling you which crosswalk entries to add, one at a time.
+
+### Step 1b — load the catalogue into the graph
+
+**This step was missing and it is the one that decides whether the app has any
+content.** `catalogue.json` is what the trainer reads, but the API reads every
+title out of **Neo4j** (`apps/api/catalog/repository.py`). Without this load the
+graph is empty and `/api/titles/` answers the approved "graph unavailable" 503
+on a perfectly healthy database.
 
 ```bash
 docker compose -f infra/compose/compose.yaml exec app \
-  python scripts/build_models.py --snapshot 2026-12-02
+  python scripts/load_catalogue.py --catalogue data/derived/catalogue.json
 ```
 
-Outputs land in `models/` (git-ignored): stage-1 LightFM pickle, the
-four-feature stage-2 head, the catalogue and item-feature index, and
-`registry.json` with `model_version`, which is copied into every served
-snapshot. The grid search and the five-baseline comparison write
-`docs/evaluation.md`; the numbers in the thesis come from there and from a
-commit, never from a hand-typed table.
+It is idempotent: every write is a `MERGE` on the stable id, so re-running after
+a corrected import updates rows instead of duplicating them. `--reset` deletes
+existing `:Title` nodes first and **keeps** accounts, ratings, events and
+exposures — it never touches `:User`. `--dry-run` reports the payload and writes
+nothing.
 
-Restart the container after a new model is registered — the engine is loaded
-once per process.
+At the end it reads the catalogue back through the same repository the API uses
+and prints `repository.count_titles()`, so a shape mismatch fails loudly here
+rather than as an empty catalogue page.
+
+### Step 2 — registry
+
+```bash
+python scripts/build_models.py --catalogue data/derived/catalogue.json
+```
+
+This writes `models/registry.json`: the catalogue order, the item-feature
+index, the fixed hyperparameters, and `model_version`. It does **not** write
+the model.
+
+### Step 3 — stage 1
+
+```bash
+python scripts/train_stage1.py --interactions data/raw/interactions.csv
+# optional, to give accounts an age feature:
+python scripts/train_stage1.py --interactions ... --ages data/raw/user_ages.csv
+```
+
+Fits LightFM (logistic, 64 components, lr 0.05, 30 epochs, `num_threads=1`,
+seed 20261019) and writes `models/stage1.pkl`. The pickle holds a `Bundle` —
+the model **plus** the item-feature matrix it was fitted against — because
+rebuilding that matrix at serve time is the failure mode where every
+prediction drifts with no error.
+
+Served accounts have no trained embedding: they are matched through their
+`age_user:` feature, which is the approved cold-start path.
+
+### Step 4 — stage 2 (optional, better ordering)
+
+```bash
+python scripts/train_stage2.py --interactions data/raw/interactions.csv
+```
+
+Fits the four-feature logistic head and **registers it** in `registry.json`,
+so `has_stage2` becomes true and the API stops returning `stage1_only`. It
+imports the serving helpers (`_min_max`, `jaccard`, `mood_alignment`) rather
+than re-implementing them, so training and serving cannot diverge.
+
+### Verify
+
+```bash
+python scripts/build_models.py --check
+# registry ok: v1-..., 1784 titles, stage2=yes
+```
+
+**Restart the container** after registering a new model: the engine is loaded
+once per process, so a running container keeps serving the old artefacts.
+
+### What the three states look like
+
+| After | `/api/recommendations/` |
+|---|---|
+| step 2 only | 503 `سامانه‌ی پیشنهاد هنوز آماده نیست.` |
+| step 3 | 200, stage-1 order, `reason_codes: ["stage1_only"]` |
+| step 4 | 200, cascade order with probabilities |
+
+The catalogue, accounts, comments and moderation work in every one of those
+states — only the recommendation route degrades.
 
 ---
 

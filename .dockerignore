@@ -1,0 +1,57 @@
+# Build context is the repository root (C-184). Keep it small and free of
+# anything that must not reach an image: local dependencies, secrets, runtime
+# data, the research corpus, and the VCS history.
+#
+# The Dockerfile copies specific paths, so this file is defence in depth: it
+# also stops a 180 MB node_modules tree from being uploaded to the daemon on
+# every build.
+
+# --- VCS and editor noise --------------------------------------------------
+.git
+.github
+.vscode
+.idea
+
+# --- local secrets ---------------------------------------------------------
+.env
+.env.*
+
+# --- Python ----------------------------------------------------------------
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.egg-info
+
+# --- Node / frontend -------------------------------------------------------
+# `dist` is rebuilt in the web stage, never copied from the host.
+node_modules
+apps/web/dist
+apps/web/.web-tests
+*.log
+
+# --- runtime state ---------------------------------------------------------
+var
+data/derived
+models
+*.sqlite3
+*.sqlite3-*
+media
+profile-photos
+archives
+
+# --- research material that is not part of the image ----------------------
+google_drive
+docs
+tests
+PROJECT_SPEC.md
+PROJECT_REVIEW_FINDINGS.md
+AGENTS.md
+README.md
+
+# --- misc ------------------------------------------------------------------
+.DS_Store
+*.tar
+*.tar.gz
+*.zip

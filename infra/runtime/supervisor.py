@@ -10,8 +10,11 @@ The contract this file implements, clause by clause from §16.3:
 1. `SIGTERM`/`SIGINT` are handled; every child gets its own process group so a
    group kill cannot orphan a grandchild.
 2. If the graph store has never been initialised, the Neo4j password is set
-   through `neo4j-admin` with the value on **stdin** — never argv, never a log
-   line.
+   with `neo4j-admin dbms set-initial-password`. Neo4j 5.26 accepts the value
+   only as a positional argument (there is no stdin form), so the value is
+   handed over the only way the tool allows and the *output* is filtered so no
+   line can echo it. The marker is `<data>/dbms/auth.ini`, the file the
+   command actually writes.
 3. Neo4j is polled on `127.0.0.1:7687` once a second for at most 180 s. On
    timeout the child is killed and the process exits 1 with one actionable
    line naming the port and Neo4j's last error.
@@ -50,6 +53,10 @@ IDLE_TICK_SECONDS = 60
 
 NEO4J_HOME = Path("/opt/neo4j")
 NEO4J_DATA = Path("/var/lib/bbchi/neo4j/data")
+# `server console` writes its pid file under server.directories.run, which
+# defaults to <home>/run — read-only in the runtime image, so it is pointed at
+# the writable data volume in the Dockerfile and repaired here.
+NEO4J_RUN = Path("/var/lib/bbchi/neo4j/run")
 NEO4J_UID = 7474
 APP_UID = 10001
 APP_HOME = Path("/var/lib/bbchi")
@@ -74,7 +81,7 @@ def set_owner(path: Path, uid: int) -> None:
     stat = path.stat()
     if stat.st_uid in (0, uid):
         try:
-            os.chown(path, uid, uid)
+            os.chown(path, uid, uid)  # the image gives every uid a same-gid group
         except PermissionError as exc:          # pragma: no cover - non-root run
             log("ERROR", "supervisor", f"cannot chown {path}: {exc.strerror}")
         return
@@ -90,6 +97,10 @@ def set_owner(path: Path, uid: int) -> None:
 def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("PYTHONUNBUFFERED", "1")
+    # This process only ever runs in the container, where WhiteNoise is the
+    # approved static-file server (C-094); leaving it to `.env` would silently
+    # ship a deployment with no CSS, JS or fonts.
+    env.setdefault("BBCHI_WHITENOISE", "1")
     if extra:
         env.update(extra)
     return env
@@ -99,6 +110,13 @@ def start(cmd: list[str], component: str, *, uid: int | None = None,
           env: dict[str, str] | None = None, cwd: str | None = None) -> subprocess.Popen:
     def demote() -> None:
         if uid is not None:
+            # setgid before setuid: after setuid the process can no longer
+            # change its group, and dropping supplementary groups keeps the
+            # child from inheriting root's.
+            try:
+                os.setgroups([])
+            except OSError:                     # pragma: no cover - non-root run
+                pass
             os.setgid(uid)
             os.setuid(uid)
 
@@ -131,42 +149,99 @@ def python_bin() -> str:
     return sys.executable or "python3"
 
 
-def bootstrap_graph_password() -> None:
-    """Set the initial password once, via stdin, with no echo and no argv.
+def _demote_to(uid: int):
+    """preexec_fn that drops to `uid`, keeping no root group memberships."""
+    def demote() -> None:
+        try:
+            os.setgroups([])
+        except OSError:                         # pragma: no cover - non-root run
+            pass
+        os.setgid(uid)
+        os.setuid(uid)
 
-    Neo4j refuses to start until a password exists. The `auth` file is the
-    marker: once it exists, the password was set and the operator owns it.
+    return demote
+
+
+def _redact(text: str, secret: str) -> str:
+    """Never let the password reach stdout, whatever the tool decides to print."""
+    if secret:
+        text = text.replace(secret, "********")
+    return text
+
+
+def _needs_password_bootstrap(auth_file: Path) -> bool:
+    """True when the graph store has never taken a password.
+
+    `auth.ini` is written by `set-initial-password` and only consumed while the
+    system database still has the single default `neo4j`/`neo4j` user, so its
+    presence is the exact "this volume was initialised once" signal. It is
+    renamed to `auth.ini.migrated` after the value is applied, which is why the
+    migrated name counts as done too.
     """
-    auth_marker = NEO4J_DATA / "dbms" / "auth"
-    if auth_marker.exists():
+    # Either name means "this volume has already been initialised".
+    migrated = auth_file.parent / (auth_file.name + ".migrated")
+    return not (auth_file.exists() or migrated.exists())
+
+
+def bootstrap_graph_password() -> None:
+    """Set the initial password once, with the value kept out of the logs.
+
+    Neo4j 5.26 takes the password as a positional argument — its picocli
+    command has no stdin option and `@file` expansion is explicitly disabled
+    (`Neo4jAdminCommand.asCommandLine` calls `setExpandAtFiles(false)`), so a
+    file cannot be passed either. The value therefore appears in this child's
+    argv, which is visible only to processes in this container; every line the
+    command prints is redacted before it is logged, and the password itself is
+    never echoed by the supervisor.
+    """
+    auth_file = NEO4J_DATA / "dbms" / "auth.ini"
+    if not _needs_password_bootstrap(auth_file):
         return
 
     password = os.environ.get("BBCHI_NEO4J_PASSWORD", "")
     if not password:
         log("ERROR", "supervisor", "BBCHI_NEO4J_PASSWORD is required on first start")
         sys.exit(2)
+    if len(password) < 8:
+        log(
+            "ERROR",
+            "supervisor",
+            "BBCHI_NEO4J_PASSWORD is shorter than Neo4j's 8-character minimum",
+        )
+        sys.exit(2)
 
-    log("INFO", "neo4j", "initialising the graph password (stdin, not logged)")
+    log("INFO", "neo4j", "initialising the graph password (value never logged)")
     env = child_env({
         "NEO4J_HOME": str(NEO4J_HOME),
         "NEO4J_CONF": str(NEO4J_HOME / "conf"),
         "JAVA_HOME": os.environ.get("JAVA_HOME", "/usr/lib/jvm/java-17-openjdk-amd64"),
     })
-    with subprocess.Popen(  # noqa: S603
-        [str(NEO4J_HOME / "bin" / "neo4j-admin"), "dbms", "set-initial-password", "-"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=env,
-        preexec_fn=lambda: (os.setgid(NEO4J_UID), os.setuid(NEO4J_UID)),
-        start_new_session=True,
-    ) as process:
-        out, _ = process.communicate(password, timeout=120)
-    # Neo4j echoes a warning on a short password; print only the first line.
-    first = (out or "").strip().splitlines()
-    if first:
-        log("INFO", "neo4j", first[-1][:200])
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [
+                str(NEO4J_HOME / "bin" / "neo4j-admin"),
+                "dbms",
+                "set-initial-password",
+                password,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            env=env,
+            preexec_fn=_demote_to(NEO4J_UID),
+            start_new_session=True,
+        )
+    except subprocess.TimeoutExpired:
+        log("ERROR", "neo4j", "set-initial-password timed out after 180s")
+        sys.exit(1)
+
+    for stream in (result.stdout, result.stderr):
+        for line in _redact(stream or "", password).strip().splitlines():
+            log("INFO", "neo4j", line[:200])
+
+    if result.returncode != 0:
+        log("ERROR", "neo4j", f"set-initial-password failed with exit code {result.returncode}")
+        sys.exit(1)
 
 
 def neo4j_command() -> list[str]:
@@ -177,6 +252,26 @@ def django_command(port: int) -> list[str]:
     return [
         python_bin(), "-m", "django", "runserver", f"0.0.0.0:{port}", "--noreload",
     ]
+
+
+def collect_static() -> bool:
+    """Copy the bundle WhiteNoise serves.
+
+    Done at start rather than at build time because `STATIC_ROOT` lives under
+    the (empty) data volume; the image keeps `apps/web/dist` for exactly this
+    step. It is fast — a few files — and idempotent.
+    """
+    log("INFO", "django", "collecting static files")
+    result = subprocess.run(  # noqa: S603
+        [python_bin(), "apps/api/manage.py", "collectstatic", "--noinput"],
+        env=child_env(),
+        cwd="/app",
+        check=False,
+    )
+    if result.returncode != 0:
+        log("ERROR", "django", f"collectstatic failed with exit code {result.returncode}")
+        return False
+    return True
 
 
 def migrate() -> bool:
@@ -262,6 +357,7 @@ def main() -> int:
     set_owner(APP_HOME / "archives", APP_UID)
     set_owner(NEO4J_DATA, NEO4J_UID)
     set_owner(APP_HOME / "neo4j" / "logs", NEO4J_UID)
+    set_owner(NEO4J_RUN, NEO4J_UID)
 
     purge_expired_archives()
 
@@ -293,6 +389,10 @@ def main() -> int:
     if _shutting_down:
         stop(graph, "neo4j", NEO4J_TERM_GRACE)
         return 0
+
+    if not collect_static():
+        stop(graph, "neo4j", NEO4J_TERM_GRACE)
+        return 1
 
     if not migrate():
         stop(graph, "neo4j", NEO4J_TERM_GRACE)
