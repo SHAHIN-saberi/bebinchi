@@ -376,3 +376,133 @@ def code_lines() -> list[tuple[int, str]]:
         for n, l in enumerate(lines, 1)
         if l.strip() and not l.strip().upper().startswith("REM")
     ]
+
+
+def test_the_dockerfile_needs_no_frontend_image() -> None:
+    """A `# syntax=` directive is a Docker Hub pull before the file is read.
+
+    It was the first thing to break a real Windows build:
+
+        failed to solve: failed to fetch anonymous token: ... 403 Forbidden
+
+    That request is for `docker/dockerfile`, a frontend *image*, not for any
+    base image this project actually needs. Nothing in the file uses build
+    features that require it: no `RUN --mount`, no `COPY --link`, no
+    `--network`. Removing the directive removes a fifth Docker Hub dependency
+    and, more importantly, stops the build from failing on a line that is not
+    the problem.
+    """
+    dockerfile = (SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    executable = [
+        line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")
+    ]
+    for line in executable:
+        assert not line.startswith("# syntax="), (
+            "a `# syntax=` directive pulls an extra Docker Hub image before the "
+            "Dockerfile is read"
+        )
+
+
+def test_the_dockerfile_uses_nothing_that_needs_a_frontend() -> None:
+    """If the directive is ever restored, this is why it is not needed."""
+    dockerfile = (SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    for feature in ("--mount=", "COPY --link", "RUN --link", "--network="):
+        for number, line in enumerate(dockerfile.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            assert feature not in line, (
+                f"line {number}: {feature!r} requires a build frontend; if that is "
+                "added on purpose, restore the `# syntax=` line and note the extra pull"
+            )
+
+
+def test_the_wizard_checks_the_registry_before_building() -> None:
+    """One clear line beats two screens of BuildKit output blaming the file."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert ":check_registry" in text, "the registry is not probed"
+    assert "auth.docker.io/token" in text, "the probe does not hit the endpoint that fails"
+    assert ":registry_warning" in text, "a failed probe says nothing"
+
+    # It has to run before the build, or it is pointless.
+    check = text.index("call :check_registry")
+    build = text.index("up -d --build")
+    assert check < build, "the registry check runs after the build"
+
+    # The probe must not be fatal: cached images or a mirror still work.
+    warning = text[text.index(":registry_warning") :]
+    assert "continue anyway" in warning.lower(), (
+        "a failed probe must not stop a build that could still succeed"
+    )
+
+
+def test_the_registry_warning_names_the_real_fixes() -> None:
+    """A message that says "check your network" helps nobody."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    # The *label*, not the `call` that names it: the first occurrence of the
+    # bare text is the call site, which has none of the messages.
+    start = text.index("\n:registry_warning\n")
+    warning = text[start : start + 2000]
+    for fix in ("Sign in to Docker Hub", "proxy", "mirror"):
+        assert fix.lower() in warning.lower(), f"the warning does not mention {fix!r}"
+
+
+def test_the_docs_explain_the_registry_failure() -> None:
+    runbook = (SCRIPT.parents[1] / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert "auth.docker.io" in runbook
+    for fix in ("registry-mirrors", "docker save"):
+        assert fix in runbook, f"the runbook does not mention {fix!r}"
+
+
+def test_the_dockerfile_has_no_heredocs() -> None:
+    """A heredoc is why the frontend directive existed, and it needs one again.
+
+    `RUN python - <<PY ... PY` is a BuildKit feature that is only guaranteed
+    when a `# syntax=` frontend is present. Since that frontend is exactly what
+    broke the build, the heredoc had to go with it: the fetch is a real file
+    now, `infra/compose/fetch_lightfm.py`, copied in and run normally.
+    """
+    dockerfile = (SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    for number, line in enumerate(dockerfile.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        assert "<<" not in line, (
+            f"line {number}: a heredoc needs a build frontend; put the code in a "
+            "file and COPY it instead"
+        )
+
+
+def test_the_lightfm_fetch_is_a_real_file_that_runs() -> None:
+    """It replaced a heredoc, so it has to behave like one: usage, then work."""
+    script = SCRIPT.parents[1] / "infra" / "compose" / "fetch_lightfm.py"
+    assert script.is_file(), "the LightFM fetch script is missing"
+
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 2, "missing arguments should exit 2"
+    assert "usage:" in result.stderr
+
+    source = script.read_text(encoding="utf-8")
+    # C-182: standard library only, no git, no curl, no new package.
+    for forbidden in ("subprocess", "import requests", "urllib3"):
+        assert forbidden not in source
+    # C-183: TLS stays verified, and extraction rejects traversal.
+    assert 'filter="data"' in source
+    assert "urlopen" in source
+
+
+def test_the_dockerfile_copies_the_fetch_script() -> None:
+    dockerfile = (SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "COPY infra/compose/fetch_lightfm.py" in dockerfile
+    assert "python /build/fetch_lightfm.py" in dockerfile

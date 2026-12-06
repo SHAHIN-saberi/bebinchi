@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 #
 # One image, one container, three child processes (§16.3, C-386/C-462).
 # Build context is the repository root (C-184).
@@ -8,6 +7,28 @@
 # Stage order is deliberate: the frontend and the LightFM wheel are built in
 # throwaway stages and only their artefacts reach the runtime image, so the
 # final image carries no Node, no compiler, and no pip cache.
+#
+# ---------------------------------------------------------------------------
+# There is deliberately no `# syntax=docker/dockerfile:1.7` line.
+#
+# It used to be here, and it was the first thing to break a real Windows build:
+#
+#   failed to solve: failed to fetch anonymous token: unexpected status from
+#   GET request to https://auth.docker.io/token?...: 403 Forbidden
+#
+# The directive makes BuildKit pull `docker/dockerfile` -- a *frontend image*
+# -- before it reads a single line of this file. That is an extra Docker Hub
+# dependency on top of the four base images, and it is the one that fails
+# first, so the error points at a line of the Dockerfile that is not the
+# problem. On a network where Docker Hub is filtered, rate-limited, or behind
+# a proxy, a build that would otherwise work dies on this line.
+#
+# Nothing in this file needs it: there are no `RUN --mount`, no
+# `COPY --link`, no `--network`, and the one heredoc (the LightFM fetch) is
+# handled by BuildKit itself. Removing the directive removes the requirement.
+#
+# The four `FROM` lines below still need Docker Hub, which is unavoidable for
+# any image. `docs/runbook.md` covers what to do when those are blocked.
 
 # --------------------------------------------------------------------------
 # 1. Frontend bundle (C-128, C-131)
@@ -44,19 +65,11 @@ RUN pip install --no-cache-dir -r requirements-build.txt
 # C-183: HTTPS with normal TLS validation; the commit pin is the integrity
 # anchor, so no separate checksum file is added.
 ARG LIGHTFM_COMMIT=688feded0717f289933b95a0134bad6fbe547331
-RUN python - <<PY
-import tarfile, urllib.request
-
-commit = "${LIGHTFM_COMMIT}"
-url = f"https://github.com/lyst/lightfm/archive/{commit}.tar.gz"
-with urllib.request.urlopen(url, timeout=120) as response:   # TLS verified
-    payload = response.read()
-with open("/build/lightfm.tar.gz", "wb") as handle:
-    handle.write(payload)
-with tarfile.open("/build/lightfm.tar.gz") as archive:
-    archive.extractall("/build/src", filter="data")
-print(f"fetched {len(payload)} bytes for commit {commit}")
-PY
+# A plain COPY plus a plain RUN, not a heredoc: a heredoc needs a build
+# frontend, and needing one is what made this stage fetch an extra Docker Hub
+# image before the build could start. See `fetch_lightfm.py`.
+COPY infra/compose/fetch_lightfm.py /build/fetch_lightfm.py
+RUN python /build/fetch_lightfm.py "${LIGHTFM_COMMIT}" /build/lightfm.tar.gz /build/src
 
 WORKDIR /build/src
 # The exact C-130 workflow, unmodified: regenerate the C sources with Cython

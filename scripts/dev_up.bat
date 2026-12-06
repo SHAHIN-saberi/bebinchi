@@ -136,6 +136,9 @@ if errorlevel 1 goto docker_stopped
 docker compose version >nul 2>&1
 if errorlevel 1 goto no_compose
 
+call :check_registry
+if "!REGISTRY_OK!"=="0" call :registry_warning
+
 if exist "%ENV_FILE%" goto env_exists
 call :write_env
 if errorlevel 1 exit /b 1
@@ -180,8 +183,45 @@ exit /b 1
 :compose_failed
 call :die "docker compose failed. The container did not start."
 call :say "Read the output above. Runbook section 1 lists the known causes."
+call :say "The full transcript is in setup-log.txt."
 pause
 exit /b 1
+
+REM Before spending minutes on a build that cannot succeed, ask Docker Hub for
+REM an anonymous pull token. That is the exact request that fails with the
+REM reported error, it takes a second, and it fails *before* the pull.
+REM
+REM A failure here is not necessarily fatal -- a machine can have the base
+REM images cached already, or route through a mirror -- so this warns and
+REM continues rather than refusing. It exists so the operator sees one clear
+REM line instead of two screens of BuildKit output that blame the Dockerfile.
+
+:check_registry
+set "REGISTRY_OK=1"
+set "REGISTRY_WHY="
+curl -s -o "%TEMP%\bbchi_token.txt" -w "%%{http_code}" --max-time 12 "https://auth.docker.io/token?scope=repository%%3Adocker%%2Fdockerfile%%3Apull&service=registry.docker.io" > "%TEMP%\bbchi_status.txt" 2>nul
+set "REGISTRY_STATUS="
+set /p REGISTRY_STATUS=<"%TEMP%\bbchi_status.txt"
+del "%TEMP%\bbchi_status.txt" >nul 2>&1
+del "%TEMP%\bbchi_token.txt" >nul 2>&1
+
+if "!REGISTRY_STATUS!"=="200" exit /b 0
+set "REGISTRY_OK=0"
+if "!REGISTRY_STATUS!"=="000" set "REGISTRY_WHY=no-response"
+if "!REGISTRY_STATUS!"=="403" set "REGISTRY_WHY=forbidden"
+if "!REGISTRY_STATUS!"=="429" set "REGISTRY_WHY=rate-limited"
+if "!REGISTRY_WHY!"=="" set "REGISTRY_WHY=status-!REGISTRY_STATUS!"
+exit /b 0
+
+:registry_warning
+call :warn "Docker Hub is not answering pulls right now. Reason: !REGISTRY_WHY!"
+call :say "The image build needs to download four base images, so it will probably fail."
+call :say "This is not a problem with the project. Three things fix it:"
+call :say "  1. Sign in to Docker Hub in Docker Desktop. Anonymous pulls are limited and often blocked."
+call :say "  2. If you are behind a company network or a VPN, turn off the proxy or the VPN for this build."
+call :say "  3. Otherwise set a mirror in Docker Desktop: Settings, Docker Engine, registry-mirrors."
+call :say "You can continue anyway; it will be retried."
+exit /b 0
 
 REM ===========================================================================
 REM  .env

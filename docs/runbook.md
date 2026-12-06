@@ -91,6 +91,56 @@ minutes; later starts are seconds.
 1.5 GB for the image. The measured values from your first run belong in
 section 8 below — the numbers in the specification are targets, not results.
 
+### If the build fails on `auth.docker.io` with 403 or 429
+
+The build needs four base images from Docker Hub (`node`, `python`, `neo4j`,
+`python`). The failure looks like this and it is **not** a problem with the
+repository:
+
+```
+failed to solve: failed to fetch anonymous token: unexpected status from
+GET request to https://auth.docker.io/token?...: 403 Forbidden
+```
+
+`403 Forbidden` comes from the anonymous token endpoint. `429` comes from the
+anonymous pull rate limit. Both mean Docker Hub refused the request before it
+ever looked at the Dockerfile.
+
+In order of what usually works:
+
+1. **Sign in to Docker Hub in Docker Desktop.** Anonymous pulls are the ones
+   that are limited and filtered; an account raises the ceiling. Settings →
+   Docker account.
+2. **Turn off the VPN or corporate proxy** for this build. A TLS-inspecting
+   proxy is the most common cause of a 403 from the *token* endpoint, because
+   it intercepts the request and Docker Hub sees something it will not serve.
+3. **Set a registry mirror.** Docker Desktop → Settings → Docker Engine, add:
+
+   ```json
+   {
+     "registry-mirrors": ["https://mirror.gcr.io"]
+   }
+   ```
+
+   then Apply & Restart. Any registry mirror your organisation runs will do;
+   `mirror.gcr.io` is Google's public read-through cache for Docker Hub.
+4. **Pull the four images explicitly** if you have another machine or a network
+   that works, then `docker save` / `docker load` them onto this one:
+
+   ```bat
+   docker pull node:26.13.0-bookworm
+   docker pull python:3.12.16-bookworm
+   docker pull neo4j:5.26.32-community
+   ```
+
+The wizard checks the token endpoint before building and prints the reason in
+one line instead of burying it, but it does not refuse to continue: cached
+images or a working mirror make the build succeed even when that probe fails.
+
+The Dockerfile itself no longer needs the `docker/dockerfile` frontend image,
+which used to be a fifth pull and the one that failed first. See the comment at
+the top of `infra/compose/Dockerfile`.
+
 ### Why readiness can take a while
 
 `/health/ready` is 200 only when SQLite is writable, `RETURN 1` succeeds on
