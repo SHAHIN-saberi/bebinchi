@@ -49,18 +49,56 @@ from apps.api.catalog.taxonomy import moods as mood_taxonomy    # noqa: E402
 QID = re.compile(r"^Q[1-9][0-9]*$")
 YEAR = re.compile(r"^[+-]?(\d{4})")
 
+#: Wikidata genre statements (**P136**) point at real items, so the *QID* is
+#: the stable key and the English label is only a convenience. Matching on the
+#: QID first means a label change upstream ("science fiction film" becoming
+#: "science-fiction film") cannot silently drop a genre; the label map below is
+#: the fallback for rows whose genre arrived without a resolvable label.
+#:
+#: Only the 18 approved genres are reachable here. Wikidata's many subgenres
+#: (`biographical film`, `slasher film`, `legal drama`) are deliberately absent:
+#: mapping them onto a parent would invent an intensity the source never gave,
+#: and C-469 keeps `subgenre` a separate layer.
+WIKIDATA_GENRE_QIDS: dict[str, str] = {
+    "Q471839": "science_fiction",     # science fiction film
+    "Q189329": "thriller",            # thriller film
+    "Q130232": "drama",               # drama film / drama
+    "Q157443": "comedy",              # comedy film
+    "Q130741": "horror",              # horror film
+    "Q2484376": "action",             # action film
+    "Q319223": "adventure",           # adventure film
+    "Q1361932": "animation",          # anime
+    "Q20650540": "animation",         # anime film
+    "Q63952888": "animation",         # anime television series
+    "Q93204": "documentary",          # documentary film
+    "Q169930": "fantasy",             # fantasy film
+    "Q4715286": "mystery",            # mystery film
+    "Q1054574": "romance",            # romance film
+    "Q11424": None,                   # (film the medium, never a genre)
+    "Q112193867": "supernatural",     # supernatural film
+    "Q4811652": "psychological",      # psychological thriller
+    "Q1068934": "sports",             # sports film
+    "Q842256": "musical",             # musical film
+    "Q369747": "war",                 # war film
+    "Q172980": "western",             # western film
+    "Q4718390": "crime",              # crime film
+}
+
 #: Wikidata's own genre labels are free text; these are the spellings the
 #: approved 18-key vocabulary is reachable from. Everything else is a review
 #: row — the list grows only by a deliberate edit here.
 WIKIDATA_GENRE_MAP: dict[str, str] = {
     "action film": "action",
     "action": "action",
+    "action thriller": "action",
     "adventure film": "adventure",
     "adventure": "adventure",
     "comedy film": "comedy",
     "comedy": "comedy",
     "crime film": "crime",
     "crime": "crime",
+    "crime thriller": "crime",
+    "detective film": "mystery",
     "documentary film": "documentary",
     "documentary": "documentary",
     "drama film": "drama",
@@ -78,11 +116,11 @@ WIKIDATA_GENRE_MAP: dict[str, str] = {
     "sci-fi film": "science_fiction",
     "thriller film": "thriller",
     "thriller": "thriller",
-    "supernatural film": "supernatural",
-    "supernatural": "supernatural",
     "psychological thriller": "psychological",
     "psychological drama": "psychological",
     "psychological horror": "psychological",
+    "supernatural film": "supernatural",
+    "supernatural": "supernatural",
     "sports film": "sports",
     "musical film": "musical",
     "musical": "musical",
@@ -205,22 +243,49 @@ def resolve_media_type(cell: str, review: Review) -> tuple[str, str | None] | No
     return resolved[0]
 
 
-def resolve_genres(labels: list[str], review: Review) -> list[dict]:
+def resolve_genres(qids: list[str], labels: list[str], review: Review) -> list[dict]:
+    """Approved genres for one title, matched by QID first and label second.
+
+    The two lists run in parallel (`genre_qids` and `genres_en` in the seed),
+    so index `i` of one belongs to index `i` of the other. A QID that is a
+    known genre wins outright; otherwise the label is tried; otherwise the row
+    is reported to the reviewer and produces no feature.
+
+    A QID deliberately mapped to `None` (`Q11424`, the film medium) is a *known*
+    non-genre: it is dropped silently rather than filling the review file with
+    a value the taxonomy has already ruled on.
+    """
     found: list[dict] = []
     seen: set[str] = set()
-    for label in labels:
-        key = WIKIDATA_GENRE_MAP.get(label.lower())
-        if key is None:
-            review.genres[label] += 1
-            continue
-        if key not in genre_taxonomy.GENRES:
-            review.genres[label] += 1        # mapped but not in the core list
-            continue
+
+    def accept(key: str) -> None:
         if key in seen:
-            continue
+            return
         seen.add(key)
         # Presence only: Wikidata has no intensity statement (see module docstring).
         found.append({"key": key, "intensity": None})
+
+    for position, qid in enumerate(qids):
+        if qid in WIKIDATA_GENRE_QIDS:
+            key = WIKIDATA_GENRE_QIDS[qid]
+            if key is None:
+                continue                     # known non-genre, not a review row
+            accept(key)
+            continue
+        label = labels[position] if position < len(labels) else ""
+        key = WIKIDATA_GENRE_MAP.get(label.lower())
+        if key is not None and key in genre_taxonomy.GENRES:
+            accept(key)
+            continue
+        review.genres[label or qid] += 1
+
+    # Labels whose QID list is shorter (or absent) still get a chance.
+    for label in labels[len(qids):]:
+        key = WIKIDATA_GENRE_MAP.get(label.lower())
+        if key is not None and key in genre_taxonomy.GENRES:
+            accept(key)
+        else:
+            review.genres[label] += 1
     return found
 
 
@@ -259,7 +324,8 @@ def build_record(row: dict, labels: dict[str, str], review: Review) -> dict | No
         "animation_subtype": subtype,
         "release_year": first_year(row.get("release_dates")),
         "runtime_minutes": first_runtime(row.get("runtime_minutes")),
-        "genres": resolve_genres(split_labels(row.get("genres_en")), review),
+        "genres": resolve_genres(split_values(row.get("genre_qids")),
+                                split_labels(row.get("genres_en")), review),
         "moods": resolve_moods([], review),
         "age_band": None,                 # review decision, never inferred
         "languages": split_values(row.get("language_qids")),

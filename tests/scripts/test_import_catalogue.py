@@ -92,6 +92,56 @@ def test_unmapped_genre_goes_to_review_and_is_dropped(importer) -> None:
     assert review.genres["soap opera"] == 1
 
 
+def test_genre_matched_by_qid_beats_an_unknown_label(importer) -> None:
+    """The QID is the stable key; a renamed label upstream must not lose it."""
+    review = importer.Review()
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q11", "title_en": "Renamed",
+         "media_types": "film", "genre_qids": "Q471839",
+         "genres_en": "science-fiction film"},   # new spelling, absent from the map
+        {}, review,
+    )
+    assert [g["key"] for g in record["genres"]] == ["science_fiction"]
+    assert dict(review.genres) == {}
+
+
+def test_film_medium_qid_is_a_known_non_genre(importer) -> None:
+    """`Q11424` is the film medium. Dropping it is a decision, not a failure."""
+    review = importer.Review()
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q12", "title_en": "Medium",
+         "media_types": "film", "genre_qids": "Q11424", "genres_en": "film"},
+        {}, review,
+    )
+    assert record["genres"] == []
+    assert dict(review.genres) == {}
+
+
+def test_every_mapped_genre_qid_is_an_approved_key(importer) -> None:
+    """No QID may point at a key outside the 18-genre vocabulary."""
+    for qid, key in importer.WIKIDATA_GENRE_QIDS.items():
+        if key is None:
+            continue
+        assert key in importer.genre_taxonomy.GENRES, f"{qid} -> {key}"
+
+
+def test_every_mapped_label_is_an_approved_key(importer) -> None:
+    for label, key in importer.WIKIDATA_GENRE_MAP.items():
+        assert key in importer.genre_taxonomy.GENRES, f"{label} -> {key}"
+
+
+def test_parallel_lists_stay_aligned(importer) -> None:
+    """Two genres, two QIDs: each must resolve to its own key."""
+    review = importer.Review()
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q13", "title_en": "Pair",
+         "media_types": "film", "genre_qids": "Q130232|Q157443",
+         "genres_en": "drama film|comedy film"},
+        {}, review,
+    )
+    assert [g["key"] for g in record["genres"]] == ["drama", "comedy"]
+
+
 def test_audience_labels_are_not_genres(importer) -> None:
     """`Shounen` is an audience facet; promoting it would change the taxonomy."""
     review = importer.Review()

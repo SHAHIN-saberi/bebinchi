@@ -221,6 +221,19 @@ re-established from `.env` by the supervisor on the next start.
 Training never runs inside the serving process (C-457 rule 1). It is a
 four-step CLI job, and each step's output is the next step's input.
 
+### Quick path — prove the pipeline with sample data
+
+If you want to see the four steps work before fetching a real catalogue:
+
+```bash
+python scripts/sample_catalogue.py --out /tmp/bbchi-sample
+# then steps 1b-4 with /tmp/bbchi-sample/catalogue.json and interactions.csv
+```
+
+Twelve **invented** works with intensities set, so every feature family gets
+exercised. It exists to make the pipeline runnable and testable offline; it is
+never data.
+
 ### Step 0 — get the inputs
 
 Two inputs are not in the repository, and both are deliberate:
@@ -264,6 +277,29 @@ feature) and **age_band** (a rating is a review decision, not a statement).
 
 Expect the first run to produce a substantial review file — that is the
 taxonomy telling you which crosswalk entries to add, one at a time.
+
+### Step 1b — load the catalogue into the graph
+
+**This step was missing and it is the one that decides whether the app has any
+content.** `catalogue.json` is what the trainer reads, but the API reads every
+title out of **Neo4j** (`apps/api/catalog/repository.py`). Without this load the
+graph is empty and `/api/titles/` answers the approved "graph unavailable" 503
+on a perfectly healthy database.
+
+```bash
+docker compose -f infra/compose/compose.yaml exec app \
+  python scripts/load_catalogue.py --catalogue data/derived/catalogue.json
+```
+
+It is idempotent: every write is a `MERGE` on the stable id, so re-running after
+a corrected import updates rows instead of duplicating them. `--reset` deletes
+existing `:Title` nodes first and **keeps** accounts, ratings, events and
+exposures — it never touches `:User`. `--dry-run` reports the payload and writes
+nothing.
+
+At the end it reads the catalogue back through the same repository the API uses
+and prints `repository.count_titles()`, so a shape mismatch fails loudly here
+rather than as an empty catalogue page.
 
 ### Step 2 — registry
 
