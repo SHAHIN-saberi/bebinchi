@@ -1,0 +1,43 @@
+# Build the base images through a mirror instead of Docker Hub.
+#
+# When Docker Hub answers the anonymous token endpoint with 403 or 429, no
+# `FROM` can resolve and the build cannot start. None of that is the project's
+# fault, and Docker's own `registry-mirrors` setting does not help: it affects
+# `docker pull`, while BuildKit resolves `FROM` through its own path.
+#
+#   docker compose -f infra/compose/compose.yaml \
+#                  -f infra/compose/compose.mirror.yaml build
+#
+# `scripts/dev_up.bat` does this automatically. It asks for a mirror when its
+# probe fails, and it also accepts BBCHI_MIRROR from the environment.
+#
+# ---------------------------------------------------------------------------
+# Why this sets three full references instead of one prefix
+#
+# A single prefix cannot express the difference between registries. The image
+# `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`, and
+# whether a mirror serves the `library/` namespace depends on the mirror:
+#
+#   docker.arvancloud.ir/library/node:26.13.0-bookworm   ArvanCloud, needs library/
+#   mirror.gcr.io/node:26.13.0-bookworm                  GCR, must NOT have it
+#
+# A prefix appended to the short name therefore works on one mirror and fails
+# on the other, with `manifest unknown` and no hint about the missing or
+# surplus `library/`. The wizard builds the correct form per mirror and passes
+# it here.
+#
+# Defaults in the Dockerfile are the stock Docker Hub references, so a build
+# without this file is byte-for-byte unchanged.
+
+services:
+  app:
+    build:
+      args:
+        # The `:-` fallback repeats the Dockerfile's default on purpose. An
+        # empty build arg does NOT fall back to `ARG`'s default -- it overrides
+        # it with the empty string, so `FROM ${NODE_IMAGE}` becomes a bare
+        # `FROM` and the build dies with a syntax error on a line that is
+        # correct in the file.
+        NODE_IMAGE: ${BBCHI_MIRROR_NODE:-node:26.13.0-bookworm}
+        PYTHON_IMAGE: ${BBCHI_MIRROR_PYTHON:-python:3.12.16-bookworm}
+        NEO4J_IMAGE: ${BBCHI_MIRROR_NEO4J:-neo4j:5.26.32-community}
