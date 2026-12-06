@@ -19,6 +19,8 @@ build/
 
 # Local secrets and runtime state
 .env
+# Transcript written by scripts/dev_up.bat
+setup-log.txt
 *.local
 .DS_Store
 # Default data root when BBCHI_DATA_DIR is unset (test artefacts, uploads)
