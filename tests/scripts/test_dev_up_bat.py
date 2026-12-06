@@ -236,3 +236,143 @@ def test_gitattributes_pins_both_wizards_line_endings() -> None:
     attributes = (SCRIPT.parents[1] / ".gitattributes").read_text(encoding="utf-8")
     assert "*.bat text eol=crlf" in attributes
     assert "*.sh text eol=lf" in attributes
+
+
+def test_no_multi_line_parenthesised_blocks(code: list[tuple[int, str]]) -> None:
+    """The bug that made the first version flash and close.
+
+    Batch `( ... )` blocks are parsed as one unit, before quoted strings are
+    honoured. A `)` inside a message, or a `!VAR!` next to a `(` inside the
+    block, ends the block early; everything after is then parsed as top-level
+    commands and the script dies on a line that looks correct on its own.
+
+    The window closes instantly because a `.bat` started by double-click has no
+    `pause`, so the error is gone before it can be read.
+
+    This wizard therefore uses no multi-line blocks at all: control flow is
+    `if ... goto label` on a single statement. The test enforces that, counting
+    parentheses only where cmd would actually see them.
+    """
+    depth = 0
+    for number, line in code:
+        if line.lower().startswith("echo"):
+            continue  # `echo 1^)` is text, and `^)` is escaped
+        scrubbed = re.sub(r"\^.", "", line)
+        scrubbed = re.sub(r'"[^"]*"', "", scrubbed)
+        scrubbed = re.sub(r"\becho\(.*", "", scrubbed, flags=re.I)
+        scrubbed = re.sub(r">>?\S*", "", scrubbed)
+        delta = scrubbed.count("(") - scrubbed.count(")")
+        depth += delta
+        assert depth == 0, (
+            f"line {number}: parenthesis outside a string opens a multi-line block; "
+            "use `if ... goto label` instead"
+        )
+
+
+def test_every_error_path_pauses() -> None:
+    """A failure that closes the window is a failure nobody can report.
+
+    Every `:die` caller that ends the run has to be followed by a `pause`, or
+    the message is gone before it is read. Subroutine-level warnings are exempt
+    because the window stays open for the menu.
+    """
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    code = [l.strip() for l in lines if l.strip() and not l.strip().upper().startswith("REM")]
+    for i, line in enumerate(code):
+        if line.startswith("call :die"):
+            window = code[i : i + 4]
+            assert any("pause" in w.lower() for w in window), (
+                f"`{line}` can end the script without a pause; the window will close "
+                f"before the message is read"
+            )
+
+
+def test_a_double_click_relaunches_into_a_console_that_stays_open() -> None:
+    """The reported symptom: "I opened the wizard file and it closed at once".
+
+    A `.bat` launched by double-click owns a console that closes when the
+    script ends, so an error message is gone before it is read. Worse, if the
+    failure is a *parse* error then no line of the file runs, so no `pause`
+    anywhere can help.
+
+    The only thing that survives a parse error is a child console started with
+    `cmd /k`, which keeps the window after the child exits. The wrapper that
+    does this must be trivial — no parentheses, no variables beyond `%~dp0`,
+    nothing that can itself fail — and it must come before anything that could
+    realistically break.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    lines = [l.strip() for l in text.splitlines()]
+    code = [l for l in lines if l and not l.upper().startswith("REM")]
+
+    relaunch = [l for l in code if "cmd /k" in l and "--inner" in l]
+    assert relaunch, "no `cmd /k` relaunch; a double-click closes on any error"
+
+    line = relaunch[0]
+    assert "start " in line, "the child must be a separate console"
+    assert '"%~f0"' in line, "the child must run this same file"
+    assert "/d " in line, "the child must start in the script's own directory"
+
+    # The guard that prevents infinite re-spawning.
+    assert any('"%~1"=="--inner"' in l for l in code), "missing the --inner guard"
+    # And the relaunch has to happen before any real work.
+    inner = next(i for i, l in enumerate(code) if l == ":inner")
+    guard = next(i for i, l in enumerate(code) if '--inner' in l and l.startswith("if"))
+    for early in ("where docker", "pushd", "set \"ROOT="):
+        positions = [i for i, l in enumerate(code) if l.startswith(early)]
+        if positions:
+            assert min(positions) > guard, f"{early!r} runs before the relaunch guard"
+    assert guard < inner
+
+
+def test_the_wrapper_itself_uses_no_parentheses() -> None:
+    """It is the one part that cannot be allowed to fail."""
+    code = [
+        l.strip()
+        for l in SCRIPT.read_text(encoding="utf-8").splitlines()
+        if l.strip() and not l.strip().upper().startswith("REM")
+    ]
+    end = code.index(":inner")
+    wrapper = code[:end]
+    for line in wrapper:
+        assert "(" not in line and ")" not in line, f"parenthesis in the wrapper: {line}"
+
+
+def test_run_is_logged_for_a_failure_nobody_could_copy() -> None:
+    """The other half of "it closed instantly": a window nobody can read.
+
+    Even with the console held open, the operator may be on a remote desktop or
+    looking at the wrong monitor. The run writes a transcript next to the
+    repository and every failure handler names it.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'set "LOG_FILE=' in text, "no transcript is written"
+    assert ">> \"%LOG_FILE%\"" in text, "nothing is appended to the transcript"
+
+    # `:die` and `:warn` both record, so a silent early exit still leaves a trace.
+    for label in (":die", ":warn"):
+        start = text.index(label + "\n")
+        body = text[start : start + 400]
+        assert "%LOG_FILE%" in body, f"{label} does not write to the transcript"
+
+    ignore = (SCRIPT.parents[1] / ".gitignore").read_text(encoding="utf-8")
+    assert "setup-log.txt" in ignore, "the transcript would be committed"
+
+
+def test_the_log_never_receives_a_password() -> None:
+    """A transcript that captures a credential is worse than no transcript."""
+    for number, line in code_lines():
+        if "%LOG_FILE%" not in line:
+            continue
+        upper = line.upper()
+        for secret in ("PASSWORD", "SECRET", "SECRET_VALUE"):
+            assert secret not in upper, f"line {number}: transcript line may hold {secret}"
+
+
+def code_lines() -> list[tuple[int, str]]:
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    return [
+        (n, l.strip())
+        for n, l in enumerate(lines, 1)
+        if l.strip() and not l.strip().upper().startswith("REM")
+    ]
