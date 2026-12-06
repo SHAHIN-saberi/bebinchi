@@ -45,6 +45,27 @@ sys.path.insert(0, str(REPO_ROOT))
 BATCH = 200
 
 
+def configure_django() -> None:
+    """Load Django settings for the graph step only.
+
+    `settings` and `common.neo4j` are Django modules: importing them without
+    configuring Django raises `ImproperlyConfigured`, and the runbook invokes
+    this script directly rather than through `manage.py`, so the documented
+    command has to configure itself.
+
+    It runs *after* argument and catalogue validation on purpose. Settings fail
+    loudly when a secret is missing, and an operator who mistyped a path should
+    be told about the path, not about `.env`.
+    """
+    import os
+
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "apps.api.config.settings")
+
+    import django
+
+    django.setup()
+
+
 def _optional_int(value) -> int | None:
     """Coerce to int or `None`; a string year must not reach an INT column."""
     if value is None or value == "":
@@ -225,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\n--dry-run: nothing was written")
         return 0
 
-    import os
+    configure_django()
 
     from django.conf import settings
 

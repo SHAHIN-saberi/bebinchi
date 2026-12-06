@@ -33,6 +33,11 @@ services:
       - bbchi_neo4j_data:/var/lib/bbchi/neo4j/data
       - bbchi_sqlite:/var/lib/bbchi/db
       - bbchi_profile_photos:/var/lib/bbchi/profile-photos
+      # Trained artefacts live at `<repo>/models` inside the image, which is
+      # rebuildable and otherwise erased by `docker compose up --build`. The
+      # wizard trains into that path, so without this volume a rebuild silently
+      # returns the app to "no model yet" and /api/recommendations/ 503s again.
+      - bbchi_models:/app/models
       # archives/ deliberately has no volume: it is 1-hour staging (C-438).
     restart: unless-stopped
     stop_grace_period: 45s
@@ -44,6 +49,7 @@ services:
       start_period: 60s
 
 volumes:
+  bbchi_models:
   bbchi_neo4j_data:
   bbchi_sqlite:
   bbchi_profile_photos:

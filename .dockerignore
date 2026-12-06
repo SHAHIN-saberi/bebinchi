@@ -42,7 +42,11 @@ profile-photos
 archives
 
 # --- research material that is not part of the image ----------------------
-google_drive
+# The collector is the one file from `google_drive/` the image needs, because
+# the first-run wizard runs it in the container. The rest of that folder is the
+# research corpus and stays out.
+google_drive/*
+!google_drive/collect_wikidata_seed.py
 docs
 tests
 PROJECT_SPEC.md
