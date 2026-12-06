@@ -114,16 +114,42 @@ In order of what usually works:
 2. **Turn off the VPN or corporate proxy** for this build. A TLS-inspecting
    proxy is the most common cause of a 403 from the *token* endpoint, because
    it intercepts the request and Docker Hub sees something it will not serve.
-3. **Set a registry mirror.** Docker Desktop → Settings → Docker Engine, add:
+3. **Build through a mirror.** This is the one that works when the first two
+   do not, because Docker's `registry-mirrors` setting affects `docker pull`
+   but **not** `docker build`: BuildKit resolves `FROM` through its own path.
+   Set the variable and the wizard passes the override file for you:
 
-   ```json
-   {
-     "registry-mirrors": ["https://mirror.gcr.io"]
-   }
+   ```bat
+   set BBCHI_BASE_REGISTRY=https://mirror.gcr.io/
+   scripts\dev_up.bat
    ```
 
-   then Apply & Restart. Any registry mirror your organisation runs will do;
-   `mirror.gcr.io` is Google's public read-through cache for Docker Hub.
+   Or let the wizard ask: when the probe fails it prints the reason and
+   prompts `Mirror to build through, blank to skip and try anyway:`. Type a
+   host and it appends the scheme and the trailing slash itself.
+
+   Under the hood that is
+
+   ```bat
+   docker compose -f infra/compose/compose.yaml ^
+                  -f infra/compose/compose.registry.yaml build
+   ```
+
+   which sets the `BBCHI_BASE_REGISTRY` build argument that prefixes all four
+   `FROM` lines. The argument defaults to empty, so a normal build is
+   unchanged and no file has to be edited.
+
+   `mirror.gcr.io` is Google's public read-through cache for Docker Hub. Any
+   mirror your organisation runs works too. A mirror that does not cache these
+   exact tags fails with a different and louder error, which is a mirror
+   problem rather than a build problem.
+
+   The `registry-mirrors` setting in Settings → Docker Engine is still worth
+   turning on for `docker pull`, but do not expect it to fix `docker build`:
+
+   ```json
+   { "registry-mirrors": ["https://mirror.gcr.io"] }
+   ```
 4. **Pull the four images explicitly** if you have another machine or a network
    that works, then `docker save` / `docker load` them onto this one:
 

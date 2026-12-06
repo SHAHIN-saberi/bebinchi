@@ -1,0 +1,31 @@
+# Build through a registry mirror instead of docker.io (optional).
+#
+# When Docker Hub answers the anonymous token endpoint with 403 or 429 the
+# build cannot start, and none of this is the project's fault. Docker's own
+# `registry-mirrors` setting fixes `docker pull` but **not** `docker build`:
+# BuildKit resolves base images through its own path and, in current Docker
+# Desktop, ignores the daemon mirror list for `FROM` unless the daemon is
+# restarted with the mirror in place *and* the builder is reset.
+#
+# This file is the reliable route: it rewrites the four base images to point at
+# whatever mirror you have access to.
+#
+#   $env:BBCHI_BASE_REGISTRY = "https://mirror.gcr.io"
+#   docker compose -f infra/compose/compose.yaml \
+#                  -f infra/compose/compose.registry.yaml build
+#
+# `scripts/dev_up.bat` does exactly that when you set BBCHI_BASE_REGISTRY, so
+# the documented path needs no manual editing.
+#
+# Caveat that matters: a mirror has to actually cache the images this project
+# pins. `mirror.gcr.io` serves Docker Hub content read-through, which is what
+# is wanted. An incomplete or stale mirror fails with a different, louder
+# error, and that is a mirror problem, not a build problem.
+
+services:
+  app:
+    build:
+      args:
+        # Empty by default: with no value the Dockerfile's `FROM` lines are
+        # unchanged and the build behaves exactly as before.
+        BBCHI_BASE_REGISTRY: ${BBCHI_BASE_REGISTRY:-}

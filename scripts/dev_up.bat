@@ -78,6 +78,8 @@ echo ======================================== >> "%LOG_FILE%"
 echo Started %DATE% %TIME% >> "%LOG_FILE%"
 echo ======================================== >> "%LOG_FILE%"
 set "COMPOSE_FILE=%ROOT%\infra\compose\compose.yaml"
+set "COMPOSE_REGISTRY=%ROOT%\infra\compose\compose.registry.yaml"
+set COMPOSE_ARGS=-f "%COMPOSE_FILE%"
 set "ENV_FILE=%ROOT%\.env"
 set "TEMPLATE=%ROOT%\.env.example"
 set "IN_CONTAINER_DATA=/var/lib/bbchi"
@@ -116,7 +118,7 @@ exit /b 1
 
 REM Single-line block form, used where one statement has to follow a test.
 :run_container
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% %*
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% %*
 exit /b %ERRORLEVEL%
 
 REM ===========================================================================
@@ -150,7 +152,7 @@ call :say "Using the existing .env, not overwritten."
 :env_ready
 call :say "Building and starting the container."
 call :say "The first build downloads images and compiles LightFM. Expect several minutes."
-docker compose -f "%COMPOSE_FILE%" up -d --build
+docker compose !COMPOSE_ARGS! up -d --build
 if errorlevel 1 goto compose_failed
 
 call :wait_ready
@@ -214,13 +216,57 @@ if "!REGISTRY_WHY!"=="" set "REGISTRY_WHY=status-!REGISTRY_STATUS!"
 exit /b 0
 
 :registry_warning
-call :warn "Docker Hub is not answering pulls right now. Reason: !REGISTRY_WHY!"
-call :say "The image build needs to download four base images, so it will probably fail."
-call :say "This is not a problem with the project. Three things fix it:"
-call :say "  1. Sign in to Docker Hub in Docker Desktop. Anonymous pulls are limited and often blocked."
-call :say "  2. If you are behind a company network or a VPN, turn off the proxy or the VPN for this build."
-call :say "  3. Otherwise set a mirror in Docker Desktop: Settings, Docker Engine, registry-mirrors."
-call :say "You can continue anyway; it will be retried."
+call :warn "Docker Hub is refusing pulls right now. Reason: !REGISTRY_WHY!"
+call :say "This is not a problem with the project. It is the network between you and Docker Hub."
+call :say ""
+call :say "Three things fix it, in order of how often they work:"
+call :say "  1. Sign in to Docker Hub in Docker Desktop, then run this file again."
+call :say "  2. Turn off the VPN or company proxy for this build, then run it again."
+call :say "  3. Build through a mirror. This wizard can do that now."
+call :say ""
+call :say "A 403 or 429 from the token endpoint is usually fixed by a mirror."
+set "MIRROR="
+set /p "MIRROR=Mirror to build through, blank to skip and try anyway: "
+if "!MIRROR!"=="" goto registry_skip_mirror
+call :apply_mirror "!MIRROR!"
+exit /b 0
+
+:registry_skip_mirror
+call :say "Skipped. The build will be attempted against Docker Hub directly."
+exit /b 0
+
+REM %1 = mirror host, e.g. https://mirror.gcr.io
+REM
+REM Adds the override file and, crucially, makes the prefix end in a slash:
+REM the ARG is concatenated straight onto the image name, so
+REM `https://mirror.gcr.io` without it produces `https://mirror.gcr.ionode:...`
+REM which fails with a confusing "invalid reference format".
+:apply_mirror
+set "MIRROR_VALUE=%~1"
+REM A bare hostname is a plausible thing to type and Docker would read it as a
+REM *user* rather than a registry. Assume https, which is what every mirror
+REM serves, rather than failing with "invalid reference format".
+if "!MIRROR_VALUE:~0,8!"=="https://" goto apply_mirror_scheme_ok
+if "!MIRROR_VALUE:~0,7!"=="http://" goto apply_mirror_scheme_ok
+set "MIRROR_VALUE=https://!MIRROR_VALUE!"
+
+:apply_mirror_scheme_ok
+REM Strip a trailing backslash, which cmd will not compare against inside
+REM quotes without doubling, then guarantee exactly one trailing slash.
+REM Getting this wrong produces `https://mirror.gcr.ionode:26.13.0-bookworm`,
+REM which fails with "invalid reference format" and no clue why.
+if "!MIRROR_VALUE:~-1!"=="\\" set "MIRROR_VALUE=!MIRROR_VALUE:~0,-1!"
+if "!MIRROR_VALUE:~-1!"=="/" goto apply_mirror_done
+set "MIRROR_VALUE=!MIRROR_VALUE!/"
+
+:apply_mirror_done
+set "BBCHI_BASE_REGISTRY=!MIRROR_VALUE!"
+REM Not `set "COMPOSE_ARGS=-f "%A%" -f "%B%""`: the final quote closes the `set`
+REM value, the inner ones become literal, and the argument list reaches docker
+REM mangled. A space-separated list of already-quoted paths is clearer.
+set COMPOSE_ARGS=-f "%COMPOSE_FILE%" -f "%COMPOSE_REGISTRY%"
+call :say "Building through !MIRROR_VALUE!"
+call :say "This only affects this run. To make it permanent, set BBCHI_BASE_REGISTRY in your environment."
 exit /b 0
 
 REM ===========================================================================
@@ -333,7 +379,7 @@ exit /b 0
 :wait_failed
 del "%TEMP%\bbchi_health.txt" >nul 2>&1
 call :warn "The service did not become ready in 180 s. Last container logs:"
-docker compose -f "%COMPOSE_FILE%" logs --tail 40 %APP_SERVICE%
+docker compose !COMPOSE_ARGS! logs --tail 40 %APP_SERVICE%
 call :die "Startup failed. Fix the cause above and run this file again."
 call :say "Runbook section 1 covers the known first-run failures."
 call :say "The full transcript of this run is in setup-log.txt next to the repository."
@@ -373,7 +419,7 @@ set "BBCHI_ADMIN_EMAIL="
 set "BBCHI_ADMIN_PASSWORD="
 if not "!ADMIN_RESULT!"=="0" goto admin_stage_failed
 
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python apps/api/manage.py bootstrap_admin < "%TEMP%\bbchi_admin.txt"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python apps/api/manage.py bootstrap_admin < "%TEMP%\bbchi_admin.txt"
 set "ADMIN_RESULT=!ERRORLEVEL!"
 
 REM The staging file holds a live password. Overwrite the bytes, then delete,
@@ -438,8 +484,8 @@ REM %1 = host path, %2 = name in the container. Sets PUSHED_PATH.
 :push_in
 set "PUSHED_PATH="
 if not exist "%~1" goto push_missing
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% mkdir -p "%IN_CONTAINER_DATA%/incoming" >nul 2>&1
-docker compose -f "%COMPOSE_FILE%" cp "%~1" "%APP_SERVICE%:%IN_CONTAINER_DATA%/incoming/%~2" >nul 2>&1
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% mkdir -p "%IN_CONTAINER_DATA%/incoming" >nul 2>&1
+docker compose !COMPOSE_ARGS! cp "%~1" "%APP_SERVICE%:%IN_CONTAINER_DATA%/incoming/%~2" >nul 2>&1
 if errorlevel 1 goto push_failed
 set "PUSHED_PATH=%IN_CONTAINER_DATA%/incoming/%~2"
 exit /b 0
@@ -456,7 +502,7 @@ REM %1 = container path, %2 = host path.
 :pull_out
 if exist "%~2\" rmdir /s /q "%~2" >nul 2>&1
 if exist "%~2" del /q "%~2" >nul 2>&1
-docker compose -f "%COMPOSE_FILE%" cp "%APP_SERVICE%:%~1" "%~2" >nul 2>&1
+docker compose !COMPOSE_ARGS! cp "%APP_SERVICE%:%~1" "%~2" >nul 2>&1
 if errorlevel 1 call :warn "Could not copy back %~1. It may not have been written."
 exit /b 0
 
@@ -487,7 +533,7 @@ exit /b 0
 call :say "Collecting the Wikidata seed."
 call :say "Writes a capped pilot sample under datasets\raw\wikidata. CC0."
 call :say "This talks to query.wikidata.org and takes a few minutes."
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python google_drive/collect_wikidata_seed.py
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python google_drive/collect_wikidata_seed.py
 if errorlevel 1 goto wikidata_failed
 call :pull_out "%IN_CONTAINER_DATA%/datasets/raw/wikidata" "%ROOT%\datasets\raw\wikidata"
 call :say "Seed copied to datasets\raw\wikidata\"
@@ -526,7 +572,7 @@ goto import_run
 call :warn "No labels file. QIDs carry the genres; unnamed values go to review."
 
 :import_run
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/import_catalogue.py --seed "!SEED_IN!" !LABELS_ARG! --out "%IN_CONTAINER_DATA%/data/derived/catalogue.json"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/import_catalogue.py --seed "!SEED_IN!" !LABELS_ARG! --out "%IN_CONTAINER_DATA%/data/derived/catalogue.json"
 if errorlevel 1 goto import_failed
 call :pull_out "%IN_CONTAINER_DATA%/data/derived" "%ROOT%\data\derived"
 call :pull_out "%IN_CONTAINER_DATA%/data/review" "%ROOT%\data\review"
@@ -554,7 +600,7 @@ if "!CATALOGUE!"=="" goto load_no_catalogue
 
 call :push_in "!CATALOGUE!" catalogue.json
 if errorlevel 1 exit /b 1
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/load_catalogue.py --catalogue "!PUSHED_PATH!"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/load_catalogue.py --catalogue "!PUSHED_PATH!"
 if errorlevel 1 goto load_failed
 call :say "Titles are now readable through the same query the API uses."
 exit /b 0
@@ -590,17 +636,17 @@ call :push_in "%ROOT%\data\derived\catalogue.json" catalogue.json
 if errorlevel 1 exit /b 1
 set "CAT_IN=!PUSHED_PATH!"
 
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/prepare_movielens.py --ratings "!RATINGS_IN!" --out "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/prepare_movielens.py --ratings "!RATINGS_IN!" --out "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
 if errorlevel 1 goto train_prepare_failed
 call :pull_out "%IN_CONTAINER_DATA%/data/raw/interactions.csv" "%ROOT%\data\raw\interactions.csv"
 
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/build_models.py --catalogue "!CAT_IN!"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/build_models.py --catalogue "!CAT_IN!"
 if errorlevel 1 goto train_build_failed
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/train_stage1.py --interactions "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/train_stage1.py --interactions "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
 if errorlevel 1 goto train_stage1_failed
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/train_stage2.py --interactions "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/train_stage2.py --interactions "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
 if errorlevel 1 goto train_stage2_failed
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/build_models.py --check
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/build_models.py --check
 call :say "Trained. models\ is a named volume, so it survives a rebuild of the image."
 exit /b 0
 

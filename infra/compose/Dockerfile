@@ -7,6 +7,28 @@
 # Stage order is deliberate: the frontend and the LightFM wheel are built in
 # throwaway stages and only their artefacts reach the runtime image, so the
 # final image carries no Node, no compiler, and no pip cache.
+
+# ---------------------------------------------------------------------------
+# Registry base, empty by default
+#
+# `BBCHI_BASE_REGISTRY` prefixes every `FROM`. Empty means the four images come
+# from Docker Hub exactly as written, which is the normal case and the one this
+# file is reviewed against.
+#
+# It exists because Docker Hub can refuse the anonymous token request with 403
+# or 429, and then no `FROM` can resolve at all:
+#
+#   failed to solve: failed to fetch anonymous token: ... 403 Forbidden
+#   >>> FROM ${BBCHI_BASE_REGISTRY}node:26.13.0-bookworm AS web
+#
+# A mirror is set with `docker compose -f ... -f compose.registry.yaml`, which
+# passes this argument. See `infra/compose/compose.registry.yaml` for why the
+# daemon's `registry-mirrors` setting is not enough for `docker build`.
+#
+# The prefix is concatenated, so it must include the scheme and a trailing
+# slash, e.g. `https://mirror.gcr.io/`. An empty value yields `node:26.13.0-...`
+# unchanged.
+ARG BBCHI_BASE_REGISTRY=""
 #
 # ---------------------------------------------------------------------------
 # There is deliberately no `# syntax=docker/dockerfile:1.7` line.
@@ -33,7 +55,7 @@
 # --------------------------------------------------------------------------
 # 1. Frontend bundle (C-128, C-131)
 # --------------------------------------------------------------------------
-FROM node:26.13.0-bookworm AS web
+FROM ${BBCHI_BASE_REGISTRY}node:26.13.0-bookworm AS web
 WORKDIR /app/apps/web
 
 # `npm ci` needs both files and refuses to run without the lock (C-131).
@@ -46,7 +68,7 @@ RUN npm run build
 # --------------------------------------------------------------------------
 # 2. LightFM wheel from the pinned upstream commit (C-130, C-180–C-183)
 # --------------------------------------------------------------------------
-FROM python:3.12.16-bookworm AS pybuild
+FROM ${BBCHI_BASE_REGISTRY}python:3.12.16-bookworm AS pybuild
 
 # C-181 permits `build-essential` here and nowhere else. It is all that is
 # needed: the full `python:3.12.16-bookworm` variant already ships the CPython
@@ -85,12 +107,12 @@ RUN ROOT=$(ls -d /build/src/lightfm-*) \
 # --------------------------------------------------------------------------
 # 3. Neo4j distribution source (C-088)
 # --------------------------------------------------------------------------
-FROM neo4j:5.26.32-community AS neo4j-src
+FROM ${BBCHI_BASE_REGISTRY}neo4j:5.26.32-community AS neo4j-src
 
 # --------------------------------------------------------------------------
 # 4. Runtime image
 # --------------------------------------------------------------------------
-FROM python:3.12.16-bookworm AS runtime
+FROM ${BBCHI_BASE_REGISTRY}python:3.12.16-bookworm AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

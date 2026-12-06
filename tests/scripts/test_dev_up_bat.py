@@ -433,8 +433,9 @@ def test_the_wizard_checks_the_registry_before_building() -> None:
     assert check < build, "the registry check runs after the build"
 
     # The probe must not be fatal: cached images or a mirror still work.
-    warning = text[text.index(":registry_warning") :]
-    assert "continue anyway" in warning.lower(), (
+    start = text.index("\n:registry_warning\n")
+    warning = text[start : start + 3000]
+    assert "try anyway" in warning.lower() or "skip" in warning.lower(), (
         "a failed probe must not stop a build that could still succeed"
     )
 
@@ -506,3 +507,86 @@ def test_the_dockerfile_copies_the_fetch_script() -> None:
     )
     assert "COPY infra/compose/fetch_lightfm.py" in dockerfile
     assert "python /build/fetch_lightfm.py" in dockerfile
+
+
+def test_a_mirror_can_be_used_without_editing_any_file() -> None:
+    """The reported failure was environmental, so the fix must be too.
+
+    Docker Hub answered the anonymous token request with `403`, and no `FROM`
+    can resolve when that happens. The operator needs a way to build through a
+    mirror **from the wizard**, not by editing a Dockerfile they did not write.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert ":apply_mirror" in text
+    assert "set /p \"MIRROR=" in text, "the wizard never asks for a mirror"
+
+    # The override file has to reach the actual build.
+    assert 'compose.registry.yaml' in text
+    assert "!COMPOSE_ARGS!" in text
+    build = [l for l in text.splitlines() if "up -d --build" in l]
+    assert build and "!COMPOSE_ARGS!" in build[0]
+
+
+def test_the_mirror_prefix_always_ends_in_a_slash() -> None:
+    """The ARG is concatenated onto the image name, so the slash is load-bearing.
+
+    Without it the reference becomes `https://mirror.gcr.ionode:26.13.0-bookworm`
+    and Docker answers with `invalid reference format`, which names neither the
+    mirror nor the missing slash.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    # The label, not the `call :apply_mirror` that names it.
+    start = text.index("\n:apply_mirror\n")
+    body = text[start : start + 1200]
+    assert 'set "MIRROR_VALUE=!MIRROR_VALUE!/"' in body
+
+    # A bare hostname must not reach Docker as a user-qualified reference.
+    assert 'https://!MIRROR_VALUE!' in body, "a bare host gets no scheme"
+
+
+def test_the_dockerfile_accepts_the_registry_prefix() -> None:
+    dockerfile = (
+        SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    assert 'ARG BBCHI_BASE_REGISTRY=""' in dockerfile, (
+        "the ARG must default to empty so a normal build is unchanged"
+    )
+    froms = [l for l in dockerfile.splitlines() if l.startswith("FROM ")]
+    assert len(froms) == 4
+    for line in froms:
+        assert line.startswith("FROM ${BBCHI_BASE_REGISTRY}"), (
+            f"a FROM line bypasses the prefix: {line}"
+        )
+
+    # The ARG has to be declared before the first FROM or it is not global.
+    arg_at = dockerfile.index("ARG BBCHI_BASE_REGISTRY")
+    first_from = dockerfile.index("\nFROM ")
+    assert arg_at < first_from
+
+
+def test_the_override_file_only_passes_the_argument() -> None:
+    override = (
+        SCRIPT.parents[1] / "infra" / "compose" / "compose.registry.yaml"
+    )
+    assert override.is_file(), "the mirror override file is missing"
+    body = [
+        l for l in override.read_text(encoding="utf-8").splitlines()
+        if l.strip() and not l.lstrip().startswith("#")
+    ]
+    joined = "\n".join(body)
+    assert "BBCHI_BASE_REGISTRY" in joined
+    # It must not redefine the service or its paths: it is layered on top.
+    for forbidden in ("volumes:", "ports:", "environment:"):
+        assert forbidden not in joined, f"the override redefines {forbidden!r}"
+
+
+def test_a_normal_build_is_completely_unaffected() -> None:
+    """The default must be byte-for-byte the behaviour that already shipped."""
+    dockerfile = (
+        SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    assert 'ARG BBCHI_BASE_REGISTRY=""' in dockerfile
+    # `""` means the four references resolve to plain Docker Hub names.
+    assert "${BBCHI_BASE_REGISTRY}node:26.13.0-bookworm" in dockerfile
+    assert "${BBCHI_BASE_REGISTRY}python:3.12.16-bookworm" in dockerfile
+    assert "${BBCHI_BASE_REGISTRY}neo4j:5.26.32-community" in dockerfile
