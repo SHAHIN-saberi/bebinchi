@@ -13,8 +13,18 @@ Linux/macOS terminal). `APP_PORT` defaults to `8000`.
 
 ```bash
 git clone <repo> bebinchi && cd bebinchi
-./scripts/dev_up.sh
+./scripts/dev_up.sh          # Linux, macOS, WSL
 ```
+
+On Windows, from `cmd` or PowerShell in the repository root:
+
+```bat
+scripts\dev_up.bat
+```
+
+Use `scripts\dev_up.bat` rather than the `.sh` under Git Bash: the batch file
+handles Windows paths and the credential staging natively, and it is the one
+that is tested for Windows line endings. WSL users should follow the POSIX path.
 
 The script does five things, in order:
 
@@ -28,6 +38,17 @@ The script does five things, in order:
    `manage.py bootstrap_admin` through **stdin**, so neither appears in `ps`,
    `.env`, or a log;
 6. offers the data menu below.
+
+### Windows specifics
+
+| Thing | Why it matters |
+|---|---|
+| Docker Desktop must be **running** | Checked before anything else. A stopped Desktop makes every later `docker compose` call hang for about a minute and then fail with a socket error that never mentions Docker Desktop. |
+| `curl.exe` | Ships with Windows 10 1803+; used for the readiness poll. If it is missing, the poll fails and you get the log dump instead of a false success. |
+| No Python or bash on the host | Every pipeline step runs inside the container. Nothing is installed on Windows. |
+| `.gitattributes` | Pins `.bat` to CRLF and `.sh` to LF, so `core.autocrlf=true` (the Windows default) cannot break either one. |
+| `.env` permissions | Tightened with `icacls` to the current user. A plain copy would inherit the folder's ACL, which commonly lets every local account read the two secrets. |
+| Paths in prompts | Type Windows paths (`C:\Users\you\Downloads\ratings.csv`). The wizard converts nothing: it copies the file into the container, so host and container paths never have to match. |
 
 ### The data menu
 
