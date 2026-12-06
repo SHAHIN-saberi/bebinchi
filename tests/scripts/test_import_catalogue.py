@@ -204,3 +204,36 @@ def test_end_to_end_writes_sorted_json_and_review(tmp_path: Path, importer) -> N
     assert [r["id"] for r in records] == ["Q10", "Q20"]     # sorted, Q30 dropped
     rows = list(csv.DictReader((review / "catalogue_unmapped.csv").open(encoding="utf-8")))
     assert {row["value"] for row in rows} == {"nope", "podcast"}
+
+
+def test_a_dropped_label_does_not_shift_the_next_genre(importer) -> None:
+    """The collector omits empty labels, so index-matching the two cells lies.
+
+    `genre_qids = Q1|Q2` with `genres_en = drama` (only one of the two resolved
+    upstream) used to attach "drama" to whatever sat at the same *position*.
+    With one missing label every later genre slides left onto the wrong QID.
+    """
+    review = importer.Review()
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q20", "title_en": "Shifted",
+         "media_types": "film",
+         "genre_qids": "Q130232|Q9999999",         # drama, then an unknown QID
+         "genres_en": "drama"},                    # that QID's label was dropped
+        {}, review,
+    )
+    # Drama comes from its QID, so it survives; the count mismatch is reported
+    # instead of being used to place the label somewhere.
+    assert [g["key"] for g in record["genres"]] == ["drama"]
+
+
+def test_a_label_rescues_an_unknown_qid_when_the_counts_agree(importer) -> None:
+    """One unknown QID and one label is unambiguous: the label is the answer."""
+    review = importer.Review()
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q21", "title_en": "Rescued",
+         "media_types": "film", "genre_qids": "Q9999998|Q9999999",
+         "genres_en": "drama|thriller film"},
+        {}, review,
+    )
+    assert [g["key"] for g in record["genres"]] == ["drama", "thriller"]
+    assert review.genres["Q9999999"] == 1

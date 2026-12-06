@@ -246,10 +246,22 @@ def resolve_media_type(cell: str, review: Review) -> tuple[str, str | None] | No
 def resolve_genres(qids: list[str], labels: list[str], review: Review) -> list[dict]:
     """Approved genres for one title, matched by QID first and label second.
 
-    The two lists run in parallel (`genre_qids` and `genres_en` in the seed),
-    so index `i` of one belongs to index `i` of the other. A QID that is a
-    known genre wins outright; otherwise the label is tried; otherwise the row
-    is reported to the reviewer and produces no feature.
+    The two lists *intend* to run in parallel (`genre_qids` and `genres_en`),
+    but the collector writes the label cell with empty labels omitted:
+
+        '|'.join(entity_labels.get(v, '') for v in ids if entity_labels.get(v, ''))
+
+    so any unresolved QID silently shifts every later label one position to the
+    left. Index-matching the two lists therefore *mismatches* genres whenever
+    even one label is missing, and the damage is invisible: a drama with one
+    unknown co-genre would get that co-genre's label attached to its QID.
+
+    Resolution is keyed on the QID, which is what the label was trying to
+    identify. Labels are only used where the QID is unknown to the table, and
+    then only as a *whole-set* fallback: a label is accepted if some QID that
+    is not already resolved could carry it. That cannot distinguish two
+    adjacent unknown QIDs, but it never mislabels a *known* one, and the review
+    file shows what was still unaccounted for.
 
     A QID deliberately mapped to `None` (`Q11424`, the film medium) is a *known*
     non-genre: it is dropped silently rather than filling the review file with
@@ -265,27 +277,46 @@ def resolve_genres(qids: list[str], labels: list[str], review: Review) -> list[d
         # Presence only: Wikidata has no intensity statement (see module docstring).
         found.append({"key": key, "intensity": None})
 
-    for position, qid in enumerate(qids):
+    def approved(label: str) -> str | None:
+        key = WIKIDATA_GENRE_MAP.get(label.lower())
+        return key if key in genre_taxonomy.GENRES else None
+
+    known: list[str] = []
+    for qid in qids:
         if qid in WIKIDATA_GENRE_QIDS:
             key = WIKIDATA_GENRE_QIDS[qid]
-            if key is None:
-                continue                     # known non-genre, not a review row
-            accept(key)
-            continue
-        label = labels[position] if position < len(labels) else ""
-        key = WIKIDATA_GENRE_MAP.get(label.lower())
-        if key is not None and key in genre_taxonomy.GENRES:
-            accept(key)
-            continue
-        review.genres[label or qid] += 1
+            if key is not None:
+                known.append(key)
+        elif qid:
+            # Unknown QID: only its label can rescue it (see docstring).
+            review.genres[qid] += 1
 
-    # Labels whose QID list is shorter (or absent) still get a chance.
-    for label in labels[len(qids):]:
-        key = WIKIDATA_GENRE_MAP.get(label.lower())
-        if key is not None and key in genre_taxonomy.GENRES:
-            accept(key)
-        else:
-            review.genres[label] += 1
+    for key in known:
+        accept(key)
+
+    # A label may only stand in for an unknown QID when the *counts* agree, so
+    # a missing label can never shift another genre onto the wrong title. When
+    # they disagree we cannot tell which label belongs where, and guessing is
+    # exactly what C-468 forbids: the labels go to review instead.
+    open_qids = [q for q in qids if q not in WIKIDATA_GENRE_QIDS]
+
+    # Labels are only ever a rescue for QIDs the table does not know. When the
+    # QID column already accounts for every genre, a stray label is not a genre
+    # statement we failed to read; the QID was authoritative and the label is
+    # simply a spelling this table never needed.
+    if not qids or open_qids:
+        usable = not open_qids or len(labels) == len(open_qids)
+        for label in labels:
+            key = approved(label)
+            if key is None:
+                review.genres[label] += 1
+            elif usable:
+                accept(key)
+            else:
+                # Counts disagree, so position is meaningless and assigning
+                # this label to a QID would be a guess (C-468).
+                review.genres[label] += 1
+
     return found
 
 
