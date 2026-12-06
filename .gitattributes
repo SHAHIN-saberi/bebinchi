@@ -1,0 +1,33 @@
+# Line endings are load-bearing in this repository, so they are declared rather
+# than left to each clone's `core.autocrlf`.
+#
+# * A `.bat` file with LF endings breaks `goto` and label parsing on Windows,
+#   and it fails in a way that looks like a corrupted file rather than a line
+#   ending problem.
+# * A `.sh` file with CRLF endings fails with `bad interpreter: /bin/bash^M`,
+#   which at least names the cause but still stops the first run.
+# * Everything else stays as authored, so diffs do not churn.
+
+* text=auto
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf
+
+# Data and binary artefacts: never touch their bytes.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.zip binary
+*.gz binary
+*.whl binary
+*.pkl binary

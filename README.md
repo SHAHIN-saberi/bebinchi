@@ -39,15 +39,32 @@ Design closed on 2026-12-02: 0 V1-blocking OPENs, 3 deferred post-V1 (branding, 
 ## Run
 
 ```bash
-./scripts/dev_up.sh
-# → http://localhost:8000  (APP_PORT overrides)
+./scripts/dev_up.sh          # Linux, macOS, WSL
 ```
 
-The script creates `.env` with fresh secrets (mode 600, never printed), builds
-and starts the single container, polls `/health/ready` for up to 180 s, and
-offers to create the first administrator with the password read from a
-non-echoing prompt and passed through stdin. `docs/runbook.md` covers the
-first-run failure modes, everyday commands, backup/restore and training.
+```bat
+scripts\dev_up.bat            :: Windows, in cmd or PowerShell
+```
+
+Either wizard creates `.env` with fresh secrets (never printed), builds and
+starts the single container, polls `/health/ready` for up to 180 s, offers to
+create the first administrator with the password read from a non-echoing
+prompt and passed through stdin, and then offers the data menu: collect the
+Wikidata seed, import it, load it into the graph, train, or all of them.
+
+`docs/runbook.md` covers the first-run failure modes, everyday commands,
+backup/restore and training.
+
+**Windows notes.** Docker Desktop is required and must be running; the wizard
+checks that before doing anything, because a stopped Docker Desktop turns every
+later command into a one-minute timeout. `curl.exe` ships with Windows 10 1803
+and later and is used for the readiness poll. The repository is Docker-first on
+Windows too: the scripts run *inside* the container, so no local Python, bash,
+or LightFM build is needed.
+
+Line endings are pinned in `.gitattributes`. A `.bat` checked out with LF
+breaks `goto` in a way that looks like a corrupted file, and a `.sh` checked
+out with CRLF fails with `bad interpreter: /bin/bash^M`.
 
 ## Tests
 
