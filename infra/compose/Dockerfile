@@ -142,6 +142,9 @@ RUN pip install --no-cache-dir --no-deps /tmp/wheels/*.whl && rm -rf /tmp/wheels
 
 COPY apps/api ./apps/api
 COPY scripts ./scripts
+# The wizard's "collect the seed" step runs this inside the container, and the
+# container has no network-independent copy of the repository to fall back on.
+COPY google_drive/collect_wikidata_seed.py ./google_drive/collect_wikidata_seed.py
 COPY VERSION ./VERSION
 COPY infra/runtime ./infra/runtime
 
@@ -151,6 +154,10 @@ COPY infra/runtime ./infra/runtime
 # can see it, exactly as they do on a developer's machine.
 COPY --from=web /app/apps/web/dist ./apps/web/dist
 
+# `/var/lib/bbchi` must be writable by the runtime user because the wizard's
+# data steps run *as that user* through `docker compose exec`, and they write
+# the seed, catalogue and review files under it. The image default is root, so
+# without this the collector dies with EACCES on its own output directory.
 RUN chmod +x infra/runtime/supervisor.py infra/runtime/healthcheck.py \
  && chown -R bbchi:bbchi /var/lib/bbchi /app
 

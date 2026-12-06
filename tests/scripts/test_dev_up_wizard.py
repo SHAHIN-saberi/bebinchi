@@ -1,0 +1,201 @@
+"""The first-run wizard's data menu.
+
+`scripts/dev_up.sh` is the only path most operators will ever take through this
+project, and it cannot be run in CI: it needs Docker, a build, and a network.
+What can be pinned without any of that is the part that decides *what it
+invokes and with which paths* — which is exactly where a silent bug costs an
+operator an evening.
+
+The tests below run the real functions from the real file. They stub the three
+boundaries (`docker compose exec`, `docker compose cp`, and the menu prompt), so
+a wrong argument, a path that only exists on the host, or prompt text leaking
+into a captured value fails here.
+
+Nothing in this file asserts that the scripts the wizard calls *work*; the
+runbook and `tests/scripts/test_load_catalogue.py` cover those. This covers the
+wiring between them.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import textwrap
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "dev_up.sh"
+
+
+def bash(body: str, stdin: str = "", env: dict[str, str] | None = None) -> str:
+    """Source the wizard's functions and run `body` against stubbed boundaries."""
+    preamble = textwrap.dedent(
+        """
+        set -uo pipefail
+        ROOT=/repo
+        APP_SERVICE=app
+        IN_CONTAINER_DATA=/var/lib/bbchi
+        COMPOSE_FILE=/repo/infra/compose/compose.yaml
+        APP_PORT=8000
+
+        # Every prompt and every command is recorded, so a test can assert on
+        # what was requested rather than on human-facing decoration.
+        say()  { printf 'SAY %s\\n' "$*"; }
+        warn() { printf 'WARN %s\\n' "$*" >&2; }
+        die()  { printf 'DIE %s\\n' "$*" >&2; exit 1; }
+
+        in_container() { printf 'EXEC %s\\n' "$*"; }
+        docker() {
+          printf 'DOCKER %s\\n' "$*"
+          # `compose cp` and `exec ... mkdir` are the only uses that matter.
+          return 0
+        }
+        """
+    )
+    script = textwrap.dedent(
+        f"""
+        {preamble}
+        source <(sed -n '/^# The prompt goes to stderr/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^default_if_exists()/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^push_in()/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^pull_out()/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^step_wikidata/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^step_import/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^step_load/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^step_train/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^# The menu/,/^}}/p' {SCRIPT})
+        """
+    ) + body
+    result = subprocess.run(
+        ["bash", "-c", script],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        env={**os.environ, **(env or {})},
+        timeout=30,
+    )
+    return result.stdout + result.stderr
+
+
+@pytest.fixture(scope="module")
+def wizard() -> str:
+    text = SCRIPT.read_text(encoding="utf-8")
+    for name in (
+        "run_menu",
+        "step_wikidata",
+        "step_import",
+        "step_load",
+        "step_train",
+        "push_in",
+        "ask_path",
+        "default_if_exists",
+    ):
+        assert name in text, f"{name} disappeared from the wizard"
+    return text
+
+
+def test_the_menu_offers_every_pipeline_step(wizard: str) -> None:
+    """A step that exists but is not offered may as well not exist."""
+    menu = wizard[wizard.index("# The menu"):]
+    for label in (
+        "Collect the Wikidata seed",
+        "Import the seed into catalogue.json",
+        "Load catalogue.json into the graph",
+        "Train the models",
+    ):
+        assert label in menu, label
+
+
+def test_menu_six_runs_nothing() -> None:
+    out = bash("run_menu", stdin="6\n")
+    assert "Nothing else to do." in out
+    assert "EXEC" not in out
+    assert "DOCKER" not in out
+
+
+def test_an_unknown_choice_runs_nothing_and_says_so() -> None:
+    out = bash("run_menu", stdin="9\n")
+    assert "Not a menu option" in out
+    assert "EXEC" not in out
+
+
+def test_empty_input_finishes_setup() -> None:
+    """Pressing Enter at the menu must not silently start a network download."""
+    out = bash("run_menu", stdin="\n")
+    assert "Nothing else to do." in out
+    assert "EXEC" not in out
+
+
+def test_the_collector_runs_inside_the_container() -> None:
+    """The collector imports `requests`; on the host it may not exist."""
+    out = bash("step_wikidata", stdin="")
+    assert "EXEC python google_drive/collect_wikidata_seed.py" in out
+
+
+def test_import_fails_loudly_without_a_seed() -> None:
+    """No seed and no existing default must stop, not run with an empty path."""
+    out = bash("step_import", stdin="\n\n")
+    assert "A seed CSV is required" in out
+    assert "import_catalogue.py" not in out
+
+
+def test_import_uses_container_paths_for_both_sides(tmp_path: Path) -> None:
+    """The image has no `data/` or `datasets/`, so a host path cannot be passed.
+
+    A host path would either not exist in the container or be resolved against
+    the wrong root, and the operator would see a file-not-found for a file they
+    can see on their own disk.
+    """
+    seed = tmp_path / "seed.csv"
+    seed.write_text("qid,title_en\nQ1,A\n", encoding="utf-8")
+    out = bash("step_import", stdin=f"{seed}\n\n")
+    assert "/var/lib/bbchi/incoming/catalog_seed.csv" in out
+    assert f"--seed {seed}" not in out
+
+
+def test_load_requires_a_catalogue() -> None:
+    out = bash("step_load", stdin="\n")
+    assert "A catalogue is required" in out
+    assert "load_catalogue.py" not in out
+
+
+def test_train_without_ratings_skips_instead_of_failing() -> None:
+    """A missing download is an expected state, not an error."""
+    out = bash("step_train", stdin="\n")
+    assert "Skipping the trainers" in out
+    assert "DIE" not in out
+    assert "prepare_movielens" not in out
+
+
+def test_prompts_never_pollute_a_captured_value() -> None:
+    """`push_in`/`ask_path` output is captured into a variable.
+
+    Anything decorative that reaches stdout becomes part of a path, and the
+    failure is a confusing "file not found" for a path nobody typed.
+    """
+    out = bash(
+        textwrap.dedent(
+            """
+            captured="$(ask_path 'Seed CSV' '')"
+            printf 'CAPTURED=[%s]\\n' "$captured"
+            """
+        ),
+        stdin="typed.csv\n",
+    )
+    assert "CAPTURED=[typed.csv]" in out
+    assert "CAPTURED=[Seed CSV" not in out
+
+
+def test_a_missing_default_is_not_offered() -> None:
+    out = bash(
+        'value="$(default_if_exists /nonexistent/file.csv)"; printf "V=[%s]\\n" "$value"'
+    )
+    assert "V=[]" in out
+
+
+def test_an_existing_default_is_offered(tmp_path: Path) -> None:
+    real = tmp_path / "present.csv"
+    real.write_text("x", encoding="utf-8")
+    out = bash(f'value="$(default_if_exists {real})"; printf "V=[%s]\\n" "$value"')
+    assert f"V=[{real}]" in out

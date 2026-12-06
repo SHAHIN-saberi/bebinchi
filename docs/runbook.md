@@ -26,7 +26,41 @@ The script does five things, in order:
 5. offers to create the first application administrator — the email is read
    normally, the password with `read -s`, and both go to
    `manage.py bootstrap_admin` through **stdin**, so neither appears in `ps`,
-   `.env`, or a log.
+   `.env`, or a log;
+6. offers the data menu below.
+
+### The data menu
+
+Setup alone gives you a working app and an empty catalogue. The menu is what
+fills it, and it exists so the first run does not require reading section 7 to
+find out that four separate scripts need running in a specific order:
+
+| Option | Runs | Needs |
+|---|---|---|
+| 1 — collect | `google_drive/collect_wikidata_seed.py` | internet |
+| 2 — import | `scripts/import_catalogue.py` | the seed; writes `data/derived/` and `data/review/` |
+| 3 — load | `scripts/load_catalogue.py` | `catalogue.json` |
+| 4 — train | `prepare_movielens.py`, `build_models.py`, `train_stage1.py`, `train_stage2.py`, `--check` | MovieLens `ratings.csv` |
+| 5 | all of the above in order | |
+| 6 | nothing | |
+
+Options 2–4 accept a path and fall back to the documented default, so a run
+that used option 1 can be finished by pressing Enter three times. The default
+is only offered when the file is actually there, so pressing Enter cannot hand
+the script a path it already knows is missing.
+
+Everything runs **inside the container**, where Neo4j and the pinned LightFM
+build live. The image does not contain `data/` or `datasets/` (they are
+git-ignored), so a host file you name is `docker cp`-ed in, and the outputs —
+`catalogue.json`, the review file, `interactions.csv`, the seed — are copied
+back to the same host paths before the step ends. Anything a step writes stays
+on your machine.
+
+Option 4 writes to `models/` inside the container, because that is where the
+API resolves `BASE_DIR/models`. That path is the `bbchi_models` volume, so the
+artefacts survive `up --build` and a restart. Without the volume a rebuild
+would quietly return the app to "no model yet" and `/api/recommendations/`
+would answer the approved 503 again with nothing obviously changed.
 
 First build is the slow part: it compiles LightFM from the pinned commit
 (C-130, C-182) and downloads the Neo4j and Node images. Expect several
