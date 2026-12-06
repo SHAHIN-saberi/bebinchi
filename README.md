@@ -23,10 +23,10 @@ Design closed on 2026-12-02: 0 V1-blocking OPENs, 3 deferred post-V1 (branding, 
 
 | Layer | State |
 |---|---|
-| Backend (Django + DRF) | implemented; 151 contract, unit and supervisor tests green |
+| Backend (Django + DRF) | implemented; 173 tests green with LightFM installed, 171 + 1 skip without it |
 | Frontend (React 19 + Vite + Tailwind 4) | implemented, RTL, self-hosted Vazirmatn; 54 unit + 18 component tests green |
 | Deploy (one image, PID-1 supervisor, Compose) | written; the Neo4j password bootstrap, static-file pipeline and `.dockerignore` were corrected and the static pipeline was verified end-to-end against WhiteNoise. The image itself is **not yet built** — the authoring environment has no Docker daemon, so the Dockerfile is unexecuted |
-| Model artefacts (`models/`) | not trained yet; without them only the recommendation route degrades, to the approved 503 |
+| Model pipeline | importer, MovieLens converter, stage-1 trainer and stage-2 head all written and **verified end-to-end** with a real fitted LightFM model; `models/` is not committed, so a clone still answers the approved 503 until you run section 7 |
 | E2E (Playwright, `tests/run-e2e.mjs`) | not written |
 
 ## What V1 will be
@@ -52,7 +52,7 @@ first-run failure modes, everyday commands, backup/restore and training.
 ## Tests
 
 ```bash
-# backend/API + supervisor: 151 tests
+# backend/API + supervisor + scripts + ML path: 173 (171 + 1 skip without LightFM)
 BBCHI_ALLOW_INSECURE_DEV=1 python -m pytest tests -q
 
 # frontend: 54 unit + 18 component tests

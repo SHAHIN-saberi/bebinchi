@@ -221,3 +221,52 @@ def test_snapshot_expires_after_the_documented_ttl(monkeypatch, member, engine):
 
     response = api.get(f"/api/recommendations/?cursor={cursor}")
     assert response.status_code == 410
+
+
+class CascadeEngine(FakeEngine):
+    """`has_stage2 = True`, so the cascade branch actually executes.
+
+    Every other test used a stage-1-only fake, which is why the branch that
+    reads `item.stage1_rank` — an attribute `Candidate` does not have — was
+    never executed. Stage 2 is optional in production, so a bug confined to
+    "stage 2 is registered" would have reached the user on the first run that
+    followed the training guide.
+    """
+
+    has_stage2 = True
+
+    def rerank(self, user_id, candidates):
+        for candidate in candidates:
+            candidate.probability = 1.0 - candidate.rank / 100
+        return sorted(candidates, key=lambda c: -(c.probability or 0.0))
+
+
+def test_cascade_path_serves_probabilities_without_crashing(monkeypatch,
+                                                            catalogue, member):
+    api, user = member
+    engine = CascadeEngine([title.to_record() for title in catalogue])
+    monkeypatch.setattr(service, "_load_engine", lambda: engine)
+    monkeypatch.setattr(service.graph, "engagement_title_ids", lambda uid: set())
+    monkeypatch.setattr(service, "recent_title_ids", lambda uid: set())
+
+    response = api.get("/api/recommendations/")
+    assert response.status_code == 200, response.content
+    body = response.json()
+    assert body["results"], "the cascade branch produced no items"
+    first = body["results"][0]
+    # The wire shape is the approved one, and reaching it at all is the point:
+    # this branch read `item.stage1_rank`, which `Candidate` does not define.
+    assert set(first) == {"title_id", "position", "reason_codes", "score_bucket"}
+    assert body["model_version"] == engine.model_version
+
+
+def test_stage1_only_path_is_labelled(monkeypatch, catalogue, member):
+    api, user = member
+    engine = FakeEngine([title.to_record() for title in catalogue])
+    monkeypatch.setattr(service, "_load_engine", lambda: engine)
+    monkeypatch.setattr(service.graph, "engagement_title_ids", lambda uid: set())
+    monkeypatch.setattr(service, "recent_title_ids", lambda uid: set())
+
+    response = api.get("/api/recommendations/")
+    assert response.status_code == 200
+    assert response.json()["results"][0]["reason_codes"][0] == "stage1_only"

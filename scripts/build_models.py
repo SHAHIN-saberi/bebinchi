@@ -37,6 +37,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = REPO_ROOT / "models"
 REGISTRY_NAME = "registry.json"
 
+# Both the repository root (for `apps.*`) and `apps/api` (for the bare
+# module names some scripts use) must be importable; without the root the
+# taxonomy import below fails on a plain `python scripts/build_models.py`.
+sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "apps" / "api"))
 
 

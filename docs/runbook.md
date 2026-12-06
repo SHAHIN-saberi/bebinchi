@@ -218,23 +218,111 @@ re-established from `.env` by the supervisor on the next start.
 
 ## 7. Training the models
 
-Training never runs inside the serving process. It is a CLI job with an
-advisory lock so two runs cannot overlap.
+Training never runs inside the serving process (C-457 rule 1). It is a
+four-step CLI job, and each step's output is the next step's input.
+
+### Step 0 — get the inputs
+
+Two inputs are not in the repository, and both are deliberate:
+
+| Input | Where | Why not committed |
+|---|---|---|
+| the Wikidata seed | `datasets/raw/wikidata/catalog_seed.csv` | collected, not authored; CC0 but large |
+| interaction data | `data/raw/interactions.csv` | MovieLens's terms forbid redistribution |
 
 ```bash
-docker compose -f infra/compose/compose.yaml exec app \
-  python scripts/build_models.py --snapshot 2026-12-02
+# the seed, if you do not already have it (writes ~1,800 works)
+python google_drive/collect_wikidata_seed.py
+
+# interactions from MovieLens 25M (download ratings.csv from grouplens.org first)
+python scripts/prepare_movielens.py \
+  --ratings data/raw/ml-25m/ratings.csv \
+  --out data/raw/interactions.csv
 ```
 
-Outputs land in `models/` (git-ignored): stage-1 LightFM pickle, the
-four-feature stage-2 head, the catalogue and item-feature index, and
-`registry.json` with `model_version`, which is copied into every served
-snapshot. The grid search and the five-baseline comparison write
-`docs/evaluation.md`; the numbers in the thesis come from there and from a
-commit, never from a hand-typed table.
+`prepare_movielens.py` maps the 0.5–5.0 star scale onto the project's 1–10
+scale (a 5-star rating is 10/10), then applies the approved thresholds:
+**≥ 6 is positive (`1.0`)**, **≤ 4 is negative (`-1.0`)**, and the neutral
+band (4.5 stars → 9.0, and 2.5 stars → 5.0) is dropped. MovieLens ids are not
+project title ids, so without a `--catalogue` crosswalk carrying
+`movielens_id` the trainer will refuse the file rather than mis-join it.
 
-Restart the container after a new model is registered — the engine is loaded
-once per process.
+### Step 1 — catalogue
+
+```bash
+python scripts/import_catalogue.py \
+  --seed datasets/raw/wikidata/catalog_seed.csv \
+  --labels datasets/raw/wikidata/entity_labels.csv \
+  --out data/derived/catalogue.json
+```
+
+Nothing is guessed (C-468). A media type, genre, or mood label the taxonomy
+does not know is written to `data/review/catalogue_unmapped.csv` and left out
+of that title's features. Two fields stay empty on purpose: **intensity**
+(Wikidata states presence only, and C-472 makes a missing intensity produce no
+feature) and **age_band** (a rating is a review decision, not a statement).
+
+Expect the first run to produce a substantial review file — that is the
+taxonomy telling you which crosswalk entries to add, one at a time.
+
+### Step 2 — registry
+
+```bash
+python scripts/build_models.py --catalogue data/derived/catalogue.json
+```
+
+This writes `models/registry.json`: the catalogue order, the item-feature
+index, the fixed hyperparameters, and `model_version`. It does **not** write
+the model.
+
+### Step 3 — stage 1
+
+```bash
+python scripts/train_stage1.py --interactions data/raw/interactions.csv
+# optional, to give accounts an age feature:
+python scripts/train_stage1.py --interactions ... --ages data/raw/user_ages.csv
+```
+
+Fits LightFM (logistic, 64 components, lr 0.05, 30 epochs, `num_threads=1`,
+seed 20261019) and writes `models/stage1.pkl`. The pickle holds a `Bundle` —
+the model **plus** the item-feature matrix it was fitted against — because
+rebuilding that matrix at serve time is the failure mode where every
+prediction drifts with no error.
+
+Served accounts have no trained embedding: they are matched through their
+`age_user:` feature, which is the approved cold-start path.
+
+### Step 4 — stage 2 (optional, better ordering)
+
+```bash
+python scripts/train_stage2.py --interactions data/raw/interactions.csv
+```
+
+Fits the four-feature logistic head and **registers it** in `registry.json`,
+so `has_stage2` becomes true and the API stops returning `stage1_only`. It
+imports the serving helpers (`_min_max`, `jaccard`, `mood_alignment`) rather
+than re-implementing them, so training and serving cannot diverge.
+
+### Verify
+
+```bash
+python scripts/build_models.py --check
+# registry ok: v1-..., 1784 titles, stage2=yes
+```
+
+**Restart the container** after registering a new model: the engine is loaded
+once per process, so a running container keeps serving the old artefacts.
+
+### What the three states look like
+
+| After | `/api/recommendations/` |
+|---|---|
+| step 2 only | 503 `سامانه‌ی پیشنهاد هنوز آماده نیست.` |
+| step 3 | 200, stage-1 order, `reason_codes: ["stage1_only"]` |
+| step 4 | 200, cascade order with probabilities |
+
+The catalogue, accounts, comments and moderation work in every one of those
+states — only the recommendation route degrades.
 
 ---
 
