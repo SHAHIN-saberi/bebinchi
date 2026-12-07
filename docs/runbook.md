@@ -142,6 +142,11 @@ In order of what usually works:
    | `docker.arvancloud.ir` | `docker.arvancloud.ir/library/node:26.13.0-bookworm` |
    | `mirror.gcr.io` | `mirror.gcr.io/node:26.13.0-bookworm` |
 
+   The probe asks for all three base images, not just node. One mirror can
+   carry `node` and not `neo4j`, and the build would then fail on the second or
+   third `FROM` after several minutes, with a `manifest unknown` naming no
+   mirror. A mirror that is missing any of the three is skipped.
+
    `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`. A
    mirror is a registry, so it is addressed by repository path and expects the
    `library/` namespace written out; ArvanCloud returns `manifest unknown`

@@ -435,7 +435,7 @@ def test_the_wizard_checks_the_registry_before_building() -> None:
     # The probe must not be fatal: a mirror, or cached images, still work.
     start = text.index("\n:registry_warning\n")
     warning = text[start : start + 1200]
-    assert "falling back" in warning.lower(), (
+    assert "Trying mirrors automatically" in warning, (
         "a failed probe must not stop a build that could still succeed"
     )
 
@@ -555,17 +555,38 @@ def test_the_mirror_is_mapped_to_the_right_reference_shape() -> None:
     assert "/library/" not in gcr, "GCR must not receive a library/ namespace"
 
 
-def test_a_mirror_is_probed_with_a_real_manifest_request() -> None:
-    """`/v2/` answering 200 proves nothing.
+def test_a_mirror_is_probed_with_the_oci_manifest_api() -> None:
+    """The first probe was a malformed URL, and a working mirror was discarded.
 
-    Several of these proxies answer the API version endpoint and then 404 the
-    image, which surfaces minutes later as `manifest unknown`.
+    It requested `https://host/library/node:26.13.0-bookworm` -- the image
+    *reference*, which is not a path any registry serves. ArvanCloud answered
+    `400 Bad Request`; the wizard called that "did not answer" and fell back to
+    Docker Hub, even though the mirror was reachable and healthy.
+
+    The distribution API is `GET /v2/<repository>/manifests/<tag>`.
     """
     text = SCRIPT.read_text(encoding="utf-8")
-    start = text.index("\n:probe_one\n")
-    body = text[start : start + 900]
-    assert "MIRROR_NODE" in body, "the probe does not use a real image reference"
-    assert 'if "!PROBE_STATUS!"=="200"' in body
+    body = text[text.index("\n:probe_path\n") : text.index("\n:mirror_images\n")]
+    assert 'set "PROBE_URL=https://!PROBE_HOST!/v2/%~1/manifests/%~2"' in body, (
+        "the probe is not the manifest API"
+    )
+    assert 'set "PROBE_URL=https://!MIRROR_NODE!"' not in text, (
+        "the probe must not request the bare image reference"
+    )
+
+
+def test_a_401_from_a_registry_counts_as_reachable() -> None:
+    """Authenticated-by-necessity is not unreachable.
+
+    A registry that requires a token for anonymous pulls answers `401` with a
+    `WWW-Authenticate` header. Treating that as failure threw away mirrors that
+    work. `400` and `404` are the real negatives: no such repository.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:probe_ok\n")
+    body = text[start : start + 600]
+    assert 'if "!PROBE_STATUS!"=="200" set "PROBE_OK=1"' in body
+    assert 'if "!PROBE_STATUS!"=="401" set "PROBE_OK=1"' in body
 
 
 def test_the_dockerfile_takes_three_full_references() -> None:
@@ -655,14 +676,97 @@ def test_the_registry_warning_does_not_make_the_user_type_a_mirror() -> None:
 
 
 def test_the_probe_url_does_not_repeat_the_host() -> None:
-    """`MIRROR_NODE` already carries the host.
+    """`MIRROR_NODE` already carries the host."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:probe_path\n") : text.index("\n:mirror_images\n")]
+    assert "https://!PROBE_HOST!/v2/" in body
+    assert "https://!MIRROR_NODE!" not in text
+    assert "PROBE_HOST!/!MIRROR_NODE!" not in text, "the host is added twice"
 
-    Prefixing it with the host again builds `https://host/host/library/node:tag`,
-    which either 404s or, worse, answers 200 with an HTML error page and makes
-    the wizard use a mirror that does not work.
+
+def test_say_with_an_empty_argument_prints_a_blank_line() -> None:
+    """The reported output had a stray `ECHO is off.` in the middle of it.
+
+    `echo %~1` with an empty `%~1` collapses to a bare `echo`, which cmd
+    answers with "ECHO is off." instead of a blank line. The wizard calls
+    `:say ""` for vertical spacing, so this printed a confusing line between
+    two real messages.
     """
     text = SCRIPT.read_text(encoding="utf-8")
-    start = text.index("\n:probe_one\n")
-    body = text[start : start + 900]
-    assert "set \"PROBE_URL=https://!MIRROR_NODE!\"" in body
-    assert "PROBE_HOST!/!MIRROR_NODE!" not in body, "the host is added twice"
+    start = text.index("\n:say\n")
+    body = text[start : start + 400]
+    assert 'if "%~1"=="" exit /b 0' in body, (
+        "an empty :say argument still reaches `echo`, printing ECHO is off."
+    )
+
+
+def test_a_403_that_survives_the_vpn_is_diagnosed_locally() -> None:
+    """The failing request is for an *anonymous* token.
+
+    That is BuildKit asking for a token when it has no credentials and will
+    not send any, so the 403 is not about who is signed in. Advising
+    `docker logout` would send the operator after a fault that does not
+    exist; the local causes are the daemon's registry mirrors (which BuildKit
+    does not consult for `FROM`) and a TLS-inspecting proxy.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:registry_warning\n")
+    body = text[start : start + 1200]
+    assert "anonymous" in body
+    assert ":run_local_checks" in body
+
+    checks = text[text.index("\n:run_local_checks\n") : text.index("\n:use_mirror\n")]
+    assert "RegistryConfig.Mirrors" in checks
+    assert "does not consult them" in checks, (
+        "the wizard must say that pull mirrors do not apply to a build"
+    )
+    assert "Proxies" in checks
+
+    # A credential reset is the wrong advice for an anonymous token request.
+    # The phrase may appear in a comment saying so; no such command may run.
+    commands = [
+        line.strip()
+        for line in text.splitlines()
+        if not line.strip().upper().startswith("REM")
+    ]
+    assert not any(c.lower().startswith("docker logout") for c in commands)
+    assert ":run_login_check" not in text
+
+
+def test_every_base_image_is_probed_not_only_node() -> None:
+    """A mirror can carry `node` and not `neo4j`.
+
+    The reported transcript failed on `FROM ${NEO4J_IMAGE}` once and
+    `FROM ${PYTHON_IMAGE}` the next time. A probe that only checked node would
+    have called that mirror good, handed all three references to the build,
+    and failed minutes later on a `manifest unknown` that names no mirror.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:probe_one\n") : text.index("\n:probe_path\n")]
+    for name, tag in (
+        ("node", "26.13.0-bookworm"),
+        ("python", "3.12.16-bookworm"),
+        ("neo4j", "5.26.32-community"),
+    ):
+        assert f'call :probe_path "!MIRROR_REPO!{name}" "{tag}" "{name}"' in body, (
+            f"{name} is not probed"
+        )
+    # A partial mirror is rejected outright: it is not the build's fallback.
+    assert "if not \"!PROBE_MISSING!\"==\"\" goto probe_one_partial" in body
+
+
+def test_the_missing_image_is_named_once() -> None:
+    """Two consecutive `set` lines would append the name twice.
+
+    cmd expands each line separately, so the second line sees what the first
+    just wrote and the message reads "python python".
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:probe_path\n") : text.index("\n:mirror_images\n")]
+    lines = [l.strip() for l in body.splitlines()]
+    setters = [
+        i for i, l in enumerate(lines)
+        if l.startswith("set \"PROBE_MISSING=")
+    ]
+    assert len(setters) == 2, "expected a first-set and an append path"
+    assert "goto probe_path_append" in body, "the append needs its own label"

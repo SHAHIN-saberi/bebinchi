@@ -102,7 +102,11 @@ REM  Output
 REM ===========================================================================
 
 :say
+REM `echo.` then the text. When %~1 is empty, `echo %~1` collapses to a bare
+REM `echo` and cmd answers "ECHO is off." -- which is what put a stray
+REM "ECHO is off." in the middle of the mirror report.
 echo.
+if "%~1"=="" exit /b 0
 echo %~1
 exit /b 0
 
@@ -234,10 +238,22 @@ REM  `:mirror_images`) and passes them as build args.
 REM ---------------------------------------------------------------------------
 
 :registry_warning
-call :warn "Docker Hub is refusing pulls right now. Reason: !REGISTRY_WHY!"
-call :say "This is not a problem with the project. It is the network between you and Docker Hub."
-call :say ""
-call :say "Trying mirrors automatically. Each one is checked before the build."
+call :warn "Docker Hub refused the pull. Reason: !REGISTRY_WHY!"
+call :say "This is not a problem with the project."
+
+REM A 403 that does not change when the VPN is toggled is local, not a
+REM routing problem. It is *not* a sign-in problem either: the failing request
+REM is the one for an **anonymous** token, which BuildKit makes precisely when
+REM it has no credentials and is not willing to send any. `docker logout` does
+REM not change it, and advising a credential reset sent one operator after a
+REM fault that was not there. The local causes are the daemon's registry
+REM mirrors and a TLS-inspecting proxy; `:run_local_checks` names both, then
+REM gets out of the way and builds through a mirror.
+if not "!REGISTRY_WHY!"=="forbidden" goto registry_warning_network
+call :run_local_checks
+
+:registry_warning_network
+call :say "Trying mirrors automatically. Each one is checked with a real image request."
 
 REM BBCHI_MIRROR may arrive from the environment or not exist at all; under
 REM `setlocal EnableDelayedExpansion` an undefined name expands to nothing,
@@ -249,8 +265,8 @@ goto mirror_from_env
 :probe_mirrors_now
 call :probe_mirrors
 if not "!MIRROR_HOST!"=="" goto mirror_found
-call :say "No mirror answered either. Falling back to Docker Hub; the build may still fail."
-call :say "If it does: sign in to Docker Hub in Docker Desktop, or turn off the VPN and retry."
+call :say "No mirror serves all three base images. Falling back to Docker Hub; the build may still fail."
+call :say "If it does: check the proxy settings named above, or set BBCHI_MIRROR to a mirror you trust."
 exit /b 0
 
 :mirror_from_env
@@ -264,7 +280,7 @@ call :use_mirror "!MIRROR_HOST!"
 exit /b 0
 
 REM Try each known mirror in order. Sets MIRROR_HOST to the first that answers
-REM a real manifest request for node, or leaves it empty.
+REM a real manifest request for *all three* base images, or leaves it empty.
 REM
 REM A `/v2/` ping is not enough: several of these proxies answer `200` to the
 REM API version endpoint and then `404` for the image, which is the failure the
@@ -276,21 +292,66 @@ if not "!MIRROR_HOST!"=="" exit /b 0
 call :probe_one "mirror.gcr.io"
 exit /b 0
 
-REM %1 = host, without scheme. Sets MIRROR_HOST when the node tag resolves.
+REM %1 = host, without scheme. Sets MIRROR_HOST when every base image resolves.
 :probe_one
 set "PROBE_HOST=%~1"
 call :mirror_images "!PROBE_HOST!"
-REM MIRROR_NODE already starts with the host, so the scheme is the only thing
-REM to add. Building it from PROBE_HOST again would produce
-REM `https://host/host/library/node:tag`.
-set "PROBE_URL=https://!MIRROR_NODE!"
-curl -s -o NUL -w "%%{http_code}" --max-time 15 "!PROBE_URL!" > "%TEMP%\bbchi_probe.txt" 2>nul
+
+REM All three base images are probed, not just node. A mirror can carry a
+REM popular image and not a niche one, and the build would then fail on the
+REM second or third `FROM` after minutes of work, with a `manifest unknown`
+REM that names no mirror. The user's transcript failed on `FROM ${NEO4J_IMAGE}`
+REM and `FROM ${PYTHON_IMAGE}` by turns; checking only node would have declared
+REM that mirror good.
+set "PROBE_OK=1"
+set "PROBE_MISSING="
+call :probe_path "!MIRROR_REPO!node" "26.13.0-bookworm" "node"
+call :probe_path "!MIRROR_REPO!python" "3.12.16-bookworm" "python"
+call :probe_path "!MIRROR_REPO!neo4j" "5.26.32-community" "neo4j"
+
+if not "!PROBE_MISSING!"=="" goto probe_one_partial
+set "MIRROR_HOST=!PROBE_HOST!"
+call :say "  !PROBE_HOST! serves all three base images."
+exit /b 0
+
+:probe_one_partial
+call :say "  !PROBE_HOST! is missing: !PROBE_MISSING!"
+exit /b 0
+
+REM %1 = repository path, %2 = tag, %3 = name for the message.
+REM Clears PROBE_OK and records the name in PROBE_MISSING when unusable.
+:probe_path
+REM The OCI distribution API, which is the only path a registry serves:
+REM
+REM   GET /v2/<repository>/manifests/<tag>
+REM
+REM The first version of this probe requested
+REM `https://host/library/node:26.13.0-bookworm` -- the image *reference*, not
+REM the API path. ArvanCloud answered `400 Bad Request`, which the wizard
+REM reported as "did not answer" and then fell back to Docker Hub, even though
+REM the mirror was reachable and working. A 400 from a live host is not a
+REM network failure; it was a malformed URL.
+set "PROBE_URL=https://!PROBE_HOST!/v2/%~1/manifests/%~2"
+
+REM `HEAD` rather than `GET`: the manifest body for a multi-platform image is
+REM a few hundred bytes, but there is no reason to download it twice, and
+REM `curl -I` reports the same status code.
+curl -s -I -o NUL -w "%%{http_code}" --max-time 15 "!PROBE_URL!" > "%TEMP%\bbchi_probe.txt" 2>nul
 set "PROBE_STATUS="
 set /p PROBE_STATUS=<"%TEMP%\bbchi_probe.txt"
 del "%TEMP%\bbchi_probe.txt" >nul 2>&1
-if "!PROBE_STATUS!"=="200" set "MIRROR_HOST=!PROBE_HOST!"
-if "!PROBE_STATUS!"=="200" call :say "  !PROBE_HOST! answers."
-if not "!PROBE_STATUS!"=="200" call :say "  !PROBE_HOST! did not answer, status !PROBE_STATUS!."
+
+call :probe_ok
+if "!PROBE_OK!"=="1" exit /b 0
+set "PROBE_OK=0"
+REM Two `set` lines in a row would append the name twice: each line is
+REM expanded separately, so the second sees what the first just wrote.
+if not "!PROBE_MISSING!"=="" goto probe_path_append
+set "PROBE_MISSING=%~3"
+exit /b 0
+
+:probe_path_append
+set "PROBE_MISSING=!PROBE_MISSING! %~3"
 exit /b 0
 
 REM %1 = mirror host. Sets MIRROR_NODE, MIRROR_PYTHON, MIRROR_NEO4J to the three
@@ -302,15 +363,53 @@ REM is where Docker Hub keeps its official images.
 :mirror_images
 set "MI_HOST=%~1"
 if "!MI_HOST!"=="mirror.gcr.io" goto mirror_images_short
+set "MIRROR_REPO=library/"
+set "MIRROR_HOST_ONLY=!MI_HOST!"
 set "MIRROR_NODE=!MI_HOST!/library/node:26.13.0-bookworm"
 set "MIRROR_PYTHON=!MI_HOST!/library/python:3.12.16-bookworm"
 set "MIRROR_NEO4J=!MI_HOST!/library/neo4j:5.26.32-community"
 exit /b 0
 
 :mirror_images_short
+set "MIRROR_REPO="
+set "MIRROR_HOST_ONLY=!MI_HOST!"
 set "MIRROR_NODE=!MI_HOST!/node:26.13.0-bookworm"
 set "MIRROR_PYTHON=!MI_HOST!/python:3.12.16-bookworm"
 set "MIRROR_NEO4J=!MI_HOST!/neo4j:5.26.32-community"
+exit /b 0
+
+REM True when the last probe returned a usable answer.
+REM
+REM `200` is the obvious success. `401` is also success: a registry that wants
+REM a token for an *anonymous* pull answers `401` with a `WWW-Authenticate`
+REM header, and that is a perfectly healthy mirror. Treating it as a failure
+REM discarded mirrors that work. `404` and `400` mean the repository is not
+REM there, which is the case this check exists to catch.
+:probe_ok
+set "PROBE_OK=0"
+if "!PROBE_STATUS!"=="200" set "PROBE_OK=1"
+if "!PROBE_STATUS!"=="401" set "PROBE_OK=1"
+if "!PROBE_STATUS!"=="000" set "PROBE_OK=0"
+exit /b 0
+
+REM Name the two local causes of a 403 on the anonymous token endpoint.
+REM
+REM Neither is changed by the VPN, which is exactly why the wizard mentions
+REM them: the operator's instinct is to fight the network, and the report that
+REM produced this check had the wizard's own probe succeeding against the same
+REM host that the build then failed to reach.
+:run_local_checks
+set "MIRRORS_LINE="
+for /f "usebackq delims=" %%L in (`docker info --format "{{json .RegistryConfig.Mirrors}}" 2^>nul`) do set "MIRRORS_LINE=%%L"
+if "!MIRRORS_LINE!"=="" goto local_checks_proxy
+if "!MIRRORS_LINE!"=="[]" goto local_checks_proxy
+call :say "Docker Desktop has registry mirrors: !MIRRORS_LINE!"
+call :say "Those are pull mirrors. BuildKit resolves FROM against the registry in the"
+call :say "image name and does not consult them, so they do not fix this."
+
+:local_checks_proxy
+call :say "If the build fails again, the remaining local cause is a proxy that"
+call :say "inspects TLS: Docker Desktop, Settings, Resources, Proxies."
 exit /b 0
 
 REM %1 = mirror host, bare or with scheme. Sets the three BBCHI_MIRROR_*
