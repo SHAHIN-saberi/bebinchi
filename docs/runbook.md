@@ -116,45 +116,58 @@ In order of what usually works:
    it intercepts the request and Docker Hub sees something it will not serve.
 3. **Let the wizard use a mirror.** It does this by itself: when the probe
    fails it walks a list, checks each with a real manifest request, and builds
-   through the first that answers. ArvanCloud first, because this project is
-   run from Iran; Google's cache second.
+   through the first that answers.
+
+   | Mirror | What it is | Has the pinned tags? |
+   |---|---|---|
+   | `docker.iranserver.com` | full Docker Hub proxy | yes |
+   | `docker.arvancloud.ir` | lazy pull-through cache | behind on recent patch tags |
+   | `mirror.gcr.io` | Google's cache | yes, but filtered from Iran |
 
    ```
-   Trying mirrors automatically. Each one is checked before the build.
-     docker.arvancloud.ir answers.
-   Using mirror: docker.arvancloud.ir
+   Trying mirrors automatically. Each one is checked with a real image request.
+     docker.iranserver.com serves all three base images.
+   Using mirror: docker.iranserver.com
    ```
 
    To pin one yourself:
 
    ```bat
-   set BBCHI_MIRROR=docker.arvancloud.ir
+   set BBCHI_MIRROR=docker.iranserver.com
    scripts\dev_up.bat
    ```
 
+   **Why ArvanCloud alone is not enough.** It is a *lazy* cache: it holds a
+   tag only after someone has pulled it through. It had
+   `library/python:3.12.16-bookworm` but answered `404` for
+   `library/node:26.13.0-bookworm` and `library/neo4j:5.26.32-community`,
+   because those patch tags were days old. It does have `node:26`,
+   `node:latest` and `neo4j:5.26-community`, so it is a healthy mirror that
+   is simply behind. That is why the chain starts with a full proxy.
+
    **The `library/` trap.**
 
-   The two mirrors want *different* image references and this is the part that
-   silently fails:
+   Every mirror takes the namespace written out:
 
    | Mirror | Node image |
    |---|---|
+   | `docker.iranserver.com` | `docker.iranserver.com/library/node:26.13.0-bookworm` |
    | `docker.arvancloud.ir` | `docker.arvancloud.ir/library/node:26.13.0-bookworm` |
-   | `mirror.gcr.io` | `mirror.gcr.io/node:26.13.0-bookworm` |
+   | `mirror.gcr.io` | `mirror.gcr.io/library/node:26.13.0-bookworm` |
 
    The probe asks for all three base images, not just node. One mirror can
    carry `node` and not `neo4j`, and the build would then fail on the second or
    third `FROM` after several minutes, with a `manifest unknown` naming no
    mirror. A mirror that is missing any of the three is skipped.
 
-   `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`. A
-   mirror is a registry, so it is addressed by repository path and expects the
-   `library/` namespace written out; ArvanCloud returns `manifest unknown`
-   without it. GCR maps the short Docker Hub name itself and must **not**
-   receive it.
+   `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`, and
+   a mirror is addressed by repository path, so it expects the namespace.
+   `mirror.gcr.io` is no exception, whatever older notes here said:
+   `/v2/library/node/manifests/<tag>` returns a real index and `/v2/node/...`
+   returns `404`.
 
-   One shared prefix cannot express that difference, which is why the
-   Dockerfile takes three separate arguments — `NODE_IMAGE`, `PYTHON_IMAGE`,
+   Because the references differ per mirror, the Dockerfile takes three
+   separate arguments — `NODE_IMAGE`, `PYTHON_IMAGE`,
    `NEO4J_IMAGE` — holding whole references, each defaulting to the exact
    Docker Hub name the project always used. With no mirror set, the build is
    unchanged byte for byte.

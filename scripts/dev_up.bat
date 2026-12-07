@@ -221,20 +221,29 @@ REM  Docker Hub answered 403 or 429, so no `FROM` can resolve. The wizard walks
 REM  a list of mirrors, uses the first one that actually serves the images, and
 REM  falls through to Docker Hub if none does.
 REM
-REM  ArvanCloud is first because this project is being run from Iran, where it
-REM  is the mirror that is reachable and fast; Google's cache is second because
-REM  it is reachable most other places.
+REM  The chain is ordered by what actually serves these exact pinned tags.
 REM
-REM  The two need *different* reference shapes and that is the whole difficulty:
+REM    docker.iranserver.com   full proxy, has every pinned tag
+REM    docker.arvancloud.ir    lazy cache: has python, lags on node/neo4j patches
+REM    mirror.gcr.io           Google's cache; accurate, but filtered from Iran
 REM
-REM    docker.arvancloud.ir/library/node:26.13.0-bookworm   needs  library/
-REM    mirror.gcr.io/node:26.13.0-bookworm                  must not have it
+REM  ArvanCloud alone is not enough, and that is what the transcript showed:
+REM  it serves `library/python:3.12.16-bookworm` but answered 404 for
+REM  `library/node:26.13.0-bookworm` and `library/neo4j:5.26.32-community`.
+REM  A lazy pull-through cache only holds tags someone has already asked for,
+REM  and those two patch tags were published days before the run. It does have
+REM  `node:26`, `node:latest` and `neo4j:5.26-community`, so it is not a broken
+REM  mirror -- just behind. Iranserver carries all three, which is why it is
+REM  tried first.
+REM
+REM  All three take `library/`. The earlier note here claimed GCR must not have
+REM  it; that was wrong. `mirror.gcr.io/v2/library/node/manifests/<tag>` returns
+REM  a real index and `/v2/node/...` returns 404, so the special case was
+REM  building exactly the path that fails -- and it is why all three GCR probes
+REM  failed on a mirror that serves the images perfectly well.
 REM
 REM  `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`; a
-REM  mirror is a registry, so it expects the namespace explicitly. GCR is the
-REM  exception that maps the short name itself. One prefix cannot serve both,
-REM  so the wizard builds the three full references per mirror (see
-REM  `:mirror_images`) and passes them as build args.
+REM  mirror is a registry, so it expects the namespace written out.
 REM ---------------------------------------------------------------------------
 
 :registry_warning
@@ -266,7 +275,7 @@ goto mirror_from_env
 call :probe_mirrors
 if not "!MIRROR_HOST!"=="" goto mirror_found
 call :say "No mirror serves all three base images. Falling back to Docker Hub; the build may still fail."
-call :say "If it does: check the proxy settings named above, or set BBCHI_MIRROR to a mirror you trust."
+call :say "Set BBCHI_MIRROR to a registry that carries node, python and neo4j."
 exit /b 0
 
 :mirror_from_env
@@ -287,6 +296,8 @@ REM API version endpoint and then `404` for the image, which is the failure the
 REM operator would otherwise see minutes later as `manifest unknown`.
 :probe_mirrors
 set "MIRROR_HOST="
+call :probe_one "docker.iranserver.com"
+if not "!MIRROR_HOST!"=="" exit /b 0
 call :probe_one "docker.arvancloud.ir"
 if not "!MIRROR_HOST!"=="" exit /b 0
 call :probe_one "mirror.gcr.io"
@@ -305,9 +316,9 @@ REM and `FROM ${PYTHON_IMAGE}` by turns; checking only node would have declared
 REM that mirror good.
 set "PROBE_OK=1"
 set "PROBE_MISSING="
-call :probe_path "!MIRROR_REPO!node" "26.13.0-bookworm" "node"
-call :probe_path "!MIRROR_REPO!python" "3.12.16-bookworm" "python"
-call :probe_path "!MIRROR_REPO!neo4j" "5.26.32-community" "neo4j"
+call :probe_path "library/node" "26.13.0-bookworm" "node"
+call :probe_path "library/python" "3.12.16-bookworm" "python"
+call :probe_path "library/neo4j" "5.26.32-community" "neo4j"
 
 if not "!PROBE_MISSING!"=="" goto probe_one_partial
 set "MIRROR_HOST=!PROBE_HOST!"
@@ -341,6 +352,16 @@ set "PROBE_STATUS="
 set /p PROBE_STATUS=<"%TEMP%\bbchi_probe.txt"
 del "%TEMP%\bbchi_probe.txt" >nul 2>&1
 
+REM `405 Method Not Allowed` means the registry is there and simply will not
+REM answer HEAD. Asking with GET costs one small manifest and keeps a working
+REM mirror from being discarded -- the same mistake `401` caused.
+if not "!PROBE_STATUS!"=="405" goto probe_path_check
+curl -s -o NUL -w "%%{http_code}" --max-time 15 -H "Accept: application/vnd.oci.image.index.v1+json" "!PROBE_URL!" > "%TEMP%\bbchi_probe.txt" 2>nul
+set "PROBE_STATUS="
+set /p PROBE_STATUS=<"%TEMP%\bbchi_probe.txt"
+del "%TEMP%\bbchi_probe.txt" >nul 2>&1
+
+:probe_path_check
 call :probe_ok
 if "!PROBE_OK!"=="1" exit /b 0
 set "PROBE_OK=0"
@@ -362,20 +383,9 @@ REM other registry is addressed by repository path and needs `library/`, which
 REM is where Docker Hub keeps its official images.
 :mirror_images
 set "MI_HOST=%~1"
-if "!MI_HOST!"=="mirror.gcr.io" goto mirror_images_short
-set "MIRROR_REPO=library/"
-set "MIRROR_HOST_ONLY=!MI_HOST!"
 set "MIRROR_NODE=!MI_HOST!/library/node:26.13.0-bookworm"
 set "MIRROR_PYTHON=!MI_HOST!/library/python:3.12.16-bookworm"
 set "MIRROR_NEO4J=!MI_HOST!/library/neo4j:5.26.32-community"
-exit /b 0
-
-:mirror_images_short
-set "MIRROR_REPO="
-set "MIRROR_HOST_ONLY=!MI_HOST!"
-set "MIRROR_NODE=!MI_HOST!/node:26.13.0-bookworm"
-set "MIRROR_PYTHON=!MI_HOST!/python:3.12.16-bookworm"
-set "MIRROR_NEO4J=!MI_HOST!/neo4j:5.26.32-community"
 exit /b 0
 
 REM True when the last probe returned a usable answer.
