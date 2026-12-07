@@ -435,7 +435,7 @@ def test_the_wizard_checks_the_registry_before_building() -> None:
     # The probe must not be fatal: a mirror, or cached images, still work.
     start = text.index("\n:registry_warning\n")
     warning = text[start : start + 1200]
-    assert "falling back" in warning.lower(), (
+    assert "Trying mirrors automatically" in warning, (
         "a failed probe must not stop a build that could still succeed"
     )
 
@@ -555,17 +555,38 @@ def test_the_mirror_is_mapped_to_the_right_reference_shape() -> None:
     assert "/library/" not in gcr, "GCR must not receive a library/ namespace"
 
 
-def test_a_mirror_is_probed_with_a_real_manifest_request() -> None:
-    """`/v2/` answering 200 proves nothing.
+def test_a_mirror_is_probed_with_the_oci_manifest_api() -> None:
+    """The first probe was a malformed URL, and a working mirror was discarded.
 
-    Several of these proxies answer the API version endpoint and then 404 the
-    image, which surfaces minutes later as `manifest unknown`.
+    It requested `https://host/library/node:26.13.0-bookworm` -- the image
+    *reference*, which is not a path any registry serves. ArvanCloud answered
+    `400 Bad Request`; the wizard called that "did not answer" and fell back to
+    Docker Hub, even though the mirror was reachable and healthy.
+
+    The distribution API is `GET /v2/<repository>/manifests/<tag>`.
     """
     text = SCRIPT.read_text(encoding="utf-8")
     start = text.index("\n:probe_one\n")
-    body = text[start : start + 900]
-    assert "MIRROR_NODE" in body, "the probe does not use a real image reference"
-    assert 'if "!PROBE_STATUS!"=="200"' in body
+    body = text[start : start + 1600]
+    assert "/v2/!MIRROR_REPO!/manifests/" in body, "the probe is not the manifest API"
+    assert "26.13.0-bookworm" in body, "the probe names no tag"
+    assert 'set "PROBE_URL=https://!MIRROR_NODE!"' not in body, (
+        "the probe must not request the bare image reference"
+    )
+
+
+def test_a_401_from_a_registry_counts_as_reachable() -> None:
+    """Authenticated-by-necessity is not unreachable.
+
+    A registry that requires a token for anonymous pulls answers `401` with a
+    `WWW-Authenticate` header. Treating that as failure threw away mirrors that
+    work. `400` and `404` are the real negatives: no such repository.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:probe_ok\n")
+    body = text[start : start + 600]
+    assert 'if "!PROBE_STATUS!"=="200" set "PROBE_OK=1"' in body
+    assert 'if "!PROBE_STATUS!"=="401" set "PROBE_OK=1"' in body
 
 
 def test_the_dockerfile_takes_three_full_references() -> None:
@@ -655,14 +676,50 @@ def test_the_registry_warning_does_not_make_the_user_type_a_mirror() -> None:
 
 
 def test_the_probe_url_does_not_repeat_the_host() -> None:
-    """`MIRROR_NODE` already carries the host.
-
-    Prefixing it with the host again builds `https://host/host/library/node:tag`,
-    which either 404s or, worse, answers 200 with an HTML error page and makes
-    the wizard use a mirror that does not work.
-    """
+    """`MIRROR_NODE` already carries the host."""
     text = SCRIPT.read_text(encoding="utf-8")
     start = text.index("\n:probe_one\n")
-    body = text[start : start + 900]
-    assert "set \"PROBE_URL=https://!MIRROR_NODE!\"" in body
+    body = text[start : start + 1600]
+    assert "https://!PROBE_HOST!/v2/" in body
+    assert "https://!MIRROR_NODE!" not in body
     assert "PROBE_HOST!/!MIRROR_NODE!" not in body, "the host is added twice"
+
+
+def test_say_with_an_empty_argument_prints_a_blank_line() -> None:
+    """The reported output had a stray `ECHO is off.` in the middle of it.
+
+    `echo %~1` with an empty `%~1` collapses to a bare `echo`, which cmd
+    answers with "ECHO is off." instead of a blank line. The wizard calls
+    `:say ""` for vertical spacing, so this printed a confusing line between
+    two real messages.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:say\n")
+    body = text[start : start + 400]
+    assert 'if "%~1"=="" exit /b 0' in body, (
+        "an empty :say argument still reaches `echo`, printing ECHO is off."
+    )
+
+
+def test_a_403_that_survives_the_vpn_points_at_stale_credentials() -> None:
+    """Toggling the VPN changed nothing, which rules the network out.
+
+    Anonymous pulls answer `200` from the token endpoint. A `403` with a valid
+    scope, unchanged by VPN, is usually this machine sending stale Docker Hub
+    credentials: a signed-out account, a changed password, an expired token.
+    The operator's instinct is to fight the network, so the wizard says this
+    and offers the reversible fix before the build.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:registry_warning\n")
+    body = text[start : start + 1500]
+    assert "stale Docker Hub credentials" in body
+    assert ":run_login_check" in body
+
+    fix = text[text.index("\n:run_login_check\n") : text.index("\n:use_mirror\n")]
+    assert "docker info --format" in fix, "the wizard does not report the signed-in account"
+    assert "docker logout" in fix, "the wizard does not offer to clear stale credentials"
+    # `docker logout` prompts on a redirected stdin and would eat the next answer.
+    assert "docker logout <nul" in fix
+    # And it must be opt-in, not something that silently changes the machine.
+    assert 'set /p "LOGOUT_ANSWER=' in fix

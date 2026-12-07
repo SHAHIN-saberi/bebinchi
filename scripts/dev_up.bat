@@ -102,7 +102,11 @@ REM  Output
 REM ===========================================================================
 
 :say
+REM `echo.` then the text. When %~1 is empty, `echo %~1` collapses to a bare
+REM `echo` and cmd answers "ECHO is off." -- which is what put a stray
+REM "ECHO is off." in the middle of the mirror report.
 echo.
+if "%~1"=="" exit /b 0
 echo %~1
 exit /b 0
 
@@ -234,10 +238,21 @@ REM  `:mirror_images`) and passes them as build args.
 REM ---------------------------------------------------------------------------
 
 :registry_warning
-call :warn "Docker Hub is refusing pulls right now. Reason: !REGISTRY_WHY!"
-call :say "This is not a problem with the project. It is the network between you and Docker Hub."
-call :say ""
-call :say "Trying mirrors automatically. Each one is checked before the build."
+call :warn "Docker Hub refused the pull. Reason: !REGISTRY_WHY!"
+call :say "This is not a problem with the project."
+
+REM A 403 from the *token* endpoint that does not change when the VPN is
+REM toggled is almost never a routing problem. Anonymous pulls answer 200; a
+REM 403 with a valid scope usually means this machine is sending stale Docker
+REM Hub credentials -- the ones Docker Desktop keeps after an account was
+REM signed out of, a password changed, or a token expired. That is worth
+REM saying up front because the operator's instinct is to fight the network.
+if not "!REGISTRY_WHY!"=="forbidden" goto registry_warning_network
+call :say "A 403 that survives turning the VPN off is usually stale Docker Hub credentials."
+call :run_login_check
+
+:registry_warning_network
+call :say "Trying mirrors automatically. Each one is checked with a real image request."
 
 REM BBCHI_MIRROR may arrive from the environment or not exist at all; under
 REM `setlocal EnableDelayedExpansion` an undefined name expands to nothing,
@@ -280,17 +295,31 @@ REM %1 = host, without scheme. Sets MIRROR_HOST when the node tag resolves.
 :probe_one
 set "PROBE_HOST=%~1"
 call :mirror_images "!PROBE_HOST!"
-REM MIRROR_NODE already starts with the host, so the scheme is the only thing
-REM to add. Building it from PROBE_HOST again would produce
-REM `https://host/host/library/node:tag`.
-set "PROBE_URL=https://!MIRROR_NODE!"
-curl -s -o NUL -w "%%{http_code}" --max-time 15 "!PROBE_URL!" > "%TEMP%\bbchi_probe.txt" 2>nul
+
+REM The OCI distribution API, which is the only path a registry serves:
+REM
+REM   GET /v2/<repository>/manifests/<tag>
+REM
+REM The first version of this probe requested
+REM `https://host/library/node:26.13.0-bookworm` -- the image *reference*, not
+REM the API path. ArvanCloud answered `400 Bad Request`, which the wizard
+REM reported as "did not answer" and then fell back to Docker Hub, even though
+REM the mirror was reachable and working. A 400 from a live host is not a
+REM network failure; it was a malformed URL.
+set "PROBE_URL=https://!PROBE_HOST!/v2/!MIRROR_REPO!/manifests/26.13.0-bookworm"
+
+REM `HEAD` rather than `GET`: the manifest body for a multi-platform image is
+REM a few hundred bytes, but there is no reason to download it twice, and
+REM `curl -I` reports the same status code.
+curl -s -I -o NUL -w "%%{http_code}" --max-time 15 "!PROBE_URL!" > "%TEMP%\bbchi_probe.txt" 2>nul
 set "PROBE_STATUS="
 set /p PROBE_STATUS=<"%TEMP%\bbchi_probe.txt"
 del "%TEMP%\bbchi_probe.txt" >nul 2>&1
-if "!PROBE_STATUS!"=="200" set "MIRROR_HOST=!PROBE_HOST!"
-if "!PROBE_STATUS!"=="200" call :say "  !PROBE_HOST! answers."
-if not "!PROBE_STATUS!"=="200" call :say "  !PROBE_HOST! did not answer, status !PROBE_STATUS!."
+
+call :probe_ok
+if "!PROBE_OK!"=="1" set "MIRROR_HOST=!PROBE_HOST!"
+if "!PROBE_OK!"=="1" call :say "  !PROBE_HOST! answers, status !PROBE_STATUS!."
+if "!PROBE_OK!"=="0" call :say "  !PROBE_HOST! has no usable image, status !PROBE_STATUS!."
 exit /b 0
 
 REM %1 = mirror host. Sets MIRROR_NODE, MIRROR_PYTHON, MIRROR_NEO4J to the three
@@ -302,15 +331,61 @@ REM is where Docker Hub keeps its official images.
 :mirror_images
 set "MI_HOST=%~1"
 if "!MI_HOST!"=="mirror.gcr.io" goto mirror_images_short
+set "MIRROR_REPO=library/node"
+set "MIRROR_HOST_ONLY=!MI_HOST!"
 set "MIRROR_NODE=!MI_HOST!/library/node:26.13.0-bookworm"
 set "MIRROR_PYTHON=!MI_HOST!/library/python:3.12.16-bookworm"
 set "MIRROR_NEO4J=!MI_HOST!/library/neo4j:5.26.32-community"
 exit /b 0
 
 :mirror_images_short
+set "MIRROR_REPO=node"
+set "MIRROR_HOST_ONLY=!MI_HOST!"
 set "MIRROR_NODE=!MI_HOST!/node:26.13.0-bookworm"
 set "MIRROR_PYTHON=!MI_HOST!/python:3.12.16-bookworm"
 set "MIRROR_NEO4J=!MI_HOST!/neo4j:5.26.32-community"
+exit /b 0
+
+REM True when the last probe returned a usable answer.
+REM
+REM `200` is the obvious success. `401` is also success: a registry that wants
+REM a token for an *anonymous* pull answers `401` with a `WWW-Authenticate`
+REM header, and that is a perfectly healthy mirror. Treating it as a failure
+REM discarded mirrors that work. `404` and `400` mean the repository is not
+REM there, which is the case this check exists to catch.
+:probe_ok
+set "PROBE_OK=0"
+if "!PROBE_STATUS!"=="200" set "PROBE_OK=1"
+if "!PROBE_STATUS!"=="401" set "PROBE_OK=1"
+if "!PROBE_STATUS!"=="000" set "PROBE_OK=0"
+exit /b 0
+
+REM Report what Docker Desktop is signed in as, and offer to clear stale
+REM credentials. `docker logout` is safe and reversible: it only removes the
+REM cached token from this machine, and a later `docker login` restores it.
+:run_login_check
+set "DOCKER_LOGIN_LINE="
+for /f "usebackq delims=" %%L in (`docker info --format "{{.Username}}" 2^>nul`) do set "DOCKER_LOGIN_LINE=%%L"
+if "!DOCKER_LOGIN_LINE!"=="" goto login_check_anonymous
+call :say "Docker Desktop is signed in as: !DOCKER_LOGIN_LINE!"
+call :say "If that account is wrong or its password changed, the token it sends is refused."
+goto login_check_offer
+
+:login_check_anonymous
+call :say "Docker Desktop is not signed in to Docker Hub at all."
+call :say "Anonymous pulls are the ones that get rate-limited and blocked."
+
+:login_check_offer
+call :say ""
+set "LOGOUT_ANSWER="
+set /p "LOGOUT_ANSWER=Clear the stored Docker Hub login now? It is reversible and often the fix [y/N]: "
+if /i not "!LOGOUT_ANSWER!"=="y" exit /b 0
+call :say "Running: docker logout"
+REM `<nul` because `docker logout` prompts for a registry when it cannot infer
+REM one, and on a redirected stdin it would consume the wizard's next answer.
+docker logout <nul >nul 2>&1
+call :say "Cleared. Run this file again; if it still fails, sign in with: docker login"
+call :say "The wizard will continue either way."
 exit /b 0
 
 REM %1 = mirror host, bare or with scheme. Sets the three BBCHI_MIRROR_*

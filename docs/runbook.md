@@ -106,21 +106,49 @@ GET request to https://auth.docker.io/token?...: 403 Forbidden
 anonymous pull rate limit. Both mean Docker Hub refused the request before it
 ever looked at the Dockerfile.
 
-In order of what usually works:
+**First, tell a network problem from a local one.** Run the same build twice,
+once with the VPN on and once with it off. If the error is byte-for-byte the
+same, the network is not the variable and no amount of proxy tuning will help.
+That is the most common case, and it has two local causes:
 
-1. **Sign in to Docker Hub in Docker Desktop.** Anonymous pulls are the ones
-   that are limited and filtered; an account raises the ceiling. Settings →
-   Docker account.
-2. **Turn off the VPN or corporate proxy** for this build. A TLS-inspecting
-   proxy is the most common cause of a 403 from the *token* endpoint, because
-   it intercepts the request and Docker Hub sees something it will not serve.
+1. **Stale Docker Hub credentials.** Anonymous pulls answer `200` from the
+   token endpoint; a `403` with a valid scope means Docker signalled the
+   request as a particular identity and that identity was refused -- a
+   signed-out account, a changed password, an expired token, a token issued
+   for a different account. Docker Desktop keeps those credentials across
+   sign-outs. Clear them:
+
+   ```bat
+   docker logout
+   ```
+
+   That removes only the cached token on this machine; `docker login`
+   restores it. Restart Docker Desktop afterwards, because the builder caches
+   `auth.docker.io` responses for the life of the daemon. The wizard runs
+   `docker info --format "{{.Username}}"`, tells you which account it found,
+   and offers to run the logout for you.
+
+2. **A build that is not the daemon.** `docker pull` and `docker build` do not
+   share a credential path:
+
+   ```bat
+   docker pull node:26.13.0-bookworm     REM works -> the daemon can pull
+   docker build -f infra/compose/Dockerfile .   REM 403s -> the builder cannot
+   ```
+
+   If the first succeeds and the second does not, the daemon is fine and the
+   problem is in the builder's credential store. `docker logout` plus a Docker
+   Desktop restart is the fix. If neither works, it is the network after all.
+
+Only after both come back clean is a mirror the answer:
+
 3. **Let the wizard use a mirror.** It does this by itself: when the probe
    fails it walks a list, checks each with a real manifest request, and builds
    through the first that answers. ArvanCloud first, because this project is
    run from Iran; Google's cache second.
 
    ```
-   Trying mirrors automatically. Each one is checked before the build.
+   Trying mirrors automatically. Each one is checked with a real image request.
      docker.arvancloud.ir answers.
    Using mirror: docker.arvancloud.ir
    ```
