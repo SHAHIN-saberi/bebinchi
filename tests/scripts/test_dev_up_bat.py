@@ -566,11 +566,11 @@ def test_a_mirror_is_probed_with_the_oci_manifest_api() -> None:
     The distribution API is `GET /v2/<repository>/manifests/<tag>`.
     """
     text = SCRIPT.read_text(encoding="utf-8")
-    start = text.index("\n:probe_one\n")
-    body = text[start : start + 1600]
-    assert "/v2/!MIRROR_REPO!/manifests/" in body, "the probe is not the manifest API"
-    assert "26.13.0-bookworm" in body, "the probe names no tag"
-    assert 'set "PROBE_URL=https://!MIRROR_NODE!"' not in body, (
+    body = text[text.index("\n:probe_path\n") : text.index("\n:mirror_images\n")]
+    assert 'set "PROBE_URL=https://!PROBE_HOST!/v2/%~1/manifests/%~2"' in body, (
+        "the probe is not the manifest API"
+    )
+    assert 'set "PROBE_URL=https://!MIRROR_NODE!"' not in text, (
         "the probe must not request the bare image reference"
     )
 
@@ -678,11 +678,10 @@ def test_the_registry_warning_does_not_make_the_user_type_a_mirror() -> None:
 def test_the_probe_url_does_not_repeat_the_host() -> None:
     """`MIRROR_NODE` already carries the host."""
     text = SCRIPT.read_text(encoding="utf-8")
-    start = text.index("\n:probe_one\n")
-    body = text[start : start + 1600]
+    body = text[text.index("\n:probe_path\n") : text.index("\n:mirror_images\n")]
     assert "https://!PROBE_HOST!/v2/" in body
-    assert "https://!MIRROR_NODE!" not in body
-    assert "PROBE_HOST!/!MIRROR_NODE!" not in body, "the host is added twice"
+    assert "https://!MIRROR_NODE!" not in text
+    assert "PROBE_HOST!/!MIRROR_NODE!" not in text, "the host is added twice"
 
 
 def test_say_with_an_empty_argument_prints_a_blank_line() -> None:
@@ -732,3 +731,42 @@ def test_a_403_that_survives_the_vpn_is_diagnosed_locally() -> None:
     ]
     assert not any(c.lower().startswith("docker logout") for c in commands)
     assert ":run_login_check" not in text
+
+
+def test_every_base_image_is_probed_not_only_node() -> None:
+    """A mirror can carry `node` and not `neo4j`.
+
+    The reported transcript failed on `FROM ${NEO4J_IMAGE}` once and
+    `FROM ${PYTHON_IMAGE}` the next time. A probe that only checked node would
+    have called that mirror good, handed all three references to the build,
+    and failed minutes later on a `manifest unknown` that names no mirror.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:probe_one\n") : text.index("\n:probe_path\n")]
+    for name, tag in (
+        ("node", "26.13.0-bookworm"),
+        ("python", "3.12.16-bookworm"),
+        ("neo4j", "5.26.32-community"),
+    ):
+        assert f'call :probe_path "!MIRROR_REPO!{name}" "{tag}" "{name}"' in body, (
+            f"{name} is not probed"
+        )
+    # A partial mirror is rejected outright: it is not the build's fallback.
+    assert "if not \"!PROBE_MISSING!\"==\"\" goto probe_one_partial" in body
+
+
+def test_the_missing_image_is_named_once() -> None:
+    """Two consecutive `set` lines would append the name twice.
+
+    cmd expands each line separately, so the second line sees what the first
+    just wrote and the message reads "python python".
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:probe_path\n") : text.index("\n:mirror_images\n")]
+    lines = [l.strip() for l in body.splitlines()]
+    setters = [
+        i for i, l in enumerate(lines)
+        if l.startswith("set \"PROBE_MISSING=")
+    ]
+    assert len(setters) == 2, "expected a first-set and an append path"
+    assert "goto probe_path_append" in body, "the append needs its own label"
