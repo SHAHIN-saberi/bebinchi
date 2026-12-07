@@ -528,31 +528,50 @@ def test_a_mirror_is_tried_automatically_when_docker_hub_refuses() -> None:
     assert order == sorted(order), "ArvanCloud must be tried before GCR"
 
 
-def test_the_mirror_is_mapped_to_the_right_reference_shape() -> None:
-    """The bug that makes one mirror work and the other fail with 404.
+def test_every_mirror_gets_the_library_namespace() -> None:
+    """`node:tag` is shorthand for `docker.io/library/node:tag`.
 
-    `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`.
-    A registry mirror is addressed by repository path, so it expects `library/`
-    spelled out -- ArvanCloud serves `docker.arvancloud.ir/library/node:tag`
-    and returns `manifest unknown` for `docker.arvancloud.ir/node:tag`.
+    A mirror is a registry addressed by repository path, so it expects the
+    namespace written out. This used to special-case GCR as "must NOT have
+    `library/`". That was false, and it was checked against the registries
+    themselves:
 
-    GCR is the exception: it maps the short Docker Hub name itself and must
-    NOT receive `library/`. A single shared prefix cannot express both, which
-    is why the three references are built per mirror.
+        mirror.gcr.io/v2/library/node/manifests/26.13.0-bookworm  -> a real index
+        mirror.gcr.io/v2/node/manifests/26.13.0-bookworm          -> 404
+
+    The special case therefore built exactly the path that fails, which is why
+    every GCR probe failed on a mirror that serves the images.
     """
     text = SCRIPT.read_text(encoding="utf-8")
-    start = text.index("\n:mirror_images\n")
-    body = text[start : start + 900]
-
-    # The generic branch adds `library/`, the GCR branch does not.
+    body = text[text.index("\n:mirror_images\n") : text.index("\n:probe_ok\n")]
     assert "!MI_HOST!/library/node:26.13.0-bookworm" in body
     assert "!MI_HOST!/library/python:3.12.16-bookworm" in body
     assert "!MI_HOST!/library/neo4j:5.26.32-community" in body
+    assert ":mirror_images_short" not in text, "there is no GCR special case any more"
+    # The probe paths must carry the namespace too, not a leftover empty prefix.
+    probe = text[text.index("\n:probe_one\n") : text.index("\n:probe_path\n")]
+    assert 'call :probe_path "library/node"' in probe
+    assert "MIRROR_REPO" not in text
 
-    gcr_start = body.index(":mirror_images_short")
-    gcr = body[gcr_start:]
-    assert "!MI_HOST!/node:26.13.0-bookworm" in gcr
-    assert "/library/" not in gcr, "GCR must not receive a library/ namespace"
+
+def test_the_chain_tries_a_full_proxy_before_a_lagging_cache() -> None:
+    """Order matters, and the order comes from what the tags actually resolve to.
+
+    ArvanCloud is a lazy pull-through cache: it had `library/python` but
+    answered 404 for `library/node:26.13.0-bookworm` and
+    `library/neo4j:5.26.32-community`, because nobody had asked for those
+    patch tags yet. It does have `node:26` and `neo4j:5.26-community`, so it is
+    a healthy mirror that is simply behind -- trying it first costs a probe
+    and gains nothing. Iranserver carries all three pinned tags.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:probe_mirrors\n") : text.index("\n:probe_one\n")]
+    order = [
+        body.index("docker.iranserver.com"),
+        body.index("docker.arvancloud.ir"),
+        body.index("mirror.gcr.io"),
+    ]
+    assert order == sorted(order), "the mirrors are tried out of order"
 
 
 def test_a_mirror_is_probed_with_the_oci_manifest_api() -> None:
@@ -748,7 +767,7 @@ def test_every_base_image_is_probed_not_only_node() -> None:
         ("python", "3.12.16-bookworm"),
         ("neo4j", "5.26.32-community"),
     ):
-        assert f'call :probe_path "!MIRROR_REPO!{name}" "{tag}" "{name}"' in body, (
+        assert f'call :probe_path "library/{name}" "{tag}" "{name}"' in body, (
             f"{name} is not probed"
         )
     # A partial mirror is rejected outright: it is not the build's fallback.
@@ -770,3 +789,15 @@ def test_the_missing_image_is_named_once() -> None:
     ]
     assert len(setters) == 2, "expected a first-set and an append path"
     assert "goto probe_path_append" in body, "the append needs its own label"
+
+
+def test_a_405_on_head_is_retried_with_get() -> None:
+    """A registry that will not answer HEAD is not a registry that is down.
+
+    Some proxies implement only GET. Counting `405` as a miss discards a
+    working mirror -- the same class of mistake as treating `401` as failure.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:probe_path\n") : text.index("\n:probe_ok\n")]
+    assert 'if not "!PROBE_STATUS!"=="405" goto probe_path_check' in body
+    assert "curl -s -o NUL" in body, "the retry must use GET, not HEAD"

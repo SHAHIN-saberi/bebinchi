@@ -14,17 +14,17 @@
 # ---------------------------------------------------------------------------
 # Why this sets three full references instead of one prefix
 #
-# A single prefix cannot express the difference between registries. The image
-# `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`, and
-# whether a mirror serves the `library/` namespace depends on the mirror:
+# `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`, and a
+# mirror is a registry addressed by repository path, so every mirror takes the
+# `library/` namespace written out:
 #
-#   docker.arvancloud.ir/library/node:26.13.0-bookworm   ArvanCloud, needs library/
-#   mirror.gcr.io/node:26.13.0-bookworm                  GCR, must NOT have it
+#   docker.iranserver.com/library/node:26.13.0-bookworm
+#   docker.arvancloud.ir/library/node:26.13.0-bookworm
+#   mirror.gcr.io/library/node:26.13.0-bookworm
 #
-# A prefix appended to the short name therefore works on one mirror and fails
-# on the other, with `manifest unknown` and no hint about the missing or
-# surplus `library/`. The wizard builds the correct form per mirror and passes
-# it here.
+# An earlier version of this file claimed GCR must *not* receive `library/`.
+# That was wrong: GCR serves `/v2/library/node/...` and 404s `/v2/node/...`.
+# The wizard builds the three full references per mirror and passes them here.
 #
 # Defaults in the Dockerfile are the stock Docker Hub references, so a build
 # without this file is byte-for-byte unchanged.
