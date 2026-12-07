@@ -432,22 +432,23 @@ def test_the_wizard_checks_the_registry_before_building() -> None:
     build = text.index("up -d --build")
     assert check < build, "the registry check runs after the build"
 
-    # The probe must not be fatal: cached images or a mirror still work.
-    warning = text[text.index(":registry_warning") :]
-    assert "continue anyway" in warning.lower(), (
+    # The probe must not be fatal: a mirror, or cached images, still work.
+    start = text.index("\n:registry_warning\n")
+    warning = text[start : start + 1200]
+    assert "falling back" in warning.lower(), (
         "a failed probe must not stop a build that could still succeed"
     )
 
 
-def test_the_registry_warning_names_the_real_fixes() -> None:
+def test_the_registry_warning_names_what_it_is_doing() -> None:
     """A message that says "check your network" helps nobody."""
     text = SCRIPT.read_text(encoding="utf-8")
-    # The *label*, not the `call` that names it: the first occurrence of the
-    # bare text is the call site, which has none of the messages.
     start = text.index("\n:registry_warning\n")
-    warning = text[start : start + 2000]
-    for fix in ("Sign in to Docker Hub", "proxy", "mirror"):
-        assert fix.lower() in warning.lower(), f"the warning does not mention {fix!r}"
+    warning = text[start : start + 1200]
+    assert "mirror" in warning.lower(), "the warning does not mention mirrors"
+    # The manual escape hatch still has to be discoverable.
+    assert "BBCHI_MIRROR" in text
+    assert "VPN" in warning or "proxy" in warning.lower()
 
 
 def test_the_docs_explain_the_registry_failure() -> None:
@@ -506,3 +507,162 @@ def test_the_dockerfile_copies_the_fetch_script() -> None:
     )
     assert "COPY infra/compose/fetch_lightfm.py" in dockerfile
     assert "python /build/fetch_lightfm.py" in dockerfile
+
+
+def test_a_mirror_is_tried_automatically_when_docker_hub_refuses() -> None:
+    """The reported failure needs no typing from the operator to be fixed.
+
+    The wizard walks a list of mirrors, uses the first that actually serves the
+    images, and falls through to Docker Hub if none does. ArvanCloud is first
+    because this project is run from Iran, where it is reachable; Google's
+    cache is the second.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert ":probe_mirrors" in text
+    assert "docker.arvancloud.ir" in text, "the ArvanCloud mirror is not tried"
+    assert "mirror.gcr.io" in text, "there is no second mirror to fall back to"
+
+    start_at = text.index("\n:probe_mirrors\n")
+    body = text[start_at : start_at + 700]
+    order = [body.index("docker.arvancloud.ir"), body.index("mirror.gcr.io")]
+    assert order == sorted(order), "ArvanCloud must be tried before GCR"
+
+
+def test_the_mirror_is_mapped_to_the_right_reference_shape() -> None:
+    """The bug that makes one mirror work and the other fail with 404.
+
+    `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`.
+    A registry mirror is addressed by repository path, so it expects `library/`
+    spelled out -- ArvanCloud serves `docker.arvancloud.ir/library/node:tag`
+    and returns `manifest unknown` for `docker.arvancloud.ir/node:tag`.
+
+    GCR is the exception: it maps the short Docker Hub name itself and must
+    NOT receive `library/`. A single shared prefix cannot express both, which
+    is why the three references are built per mirror.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:mirror_images\n")
+    body = text[start : start + 900]
+
+    # The generic branch adds `library/`, the GCR branch does not.
+    assert "!MI_HOST!/library/node:26.13.0-bookworm" in body
+    assert "!MI_HOST!/library/python:3.12.16-bookworm" in body
+    assert "!MI_HOST!/library/neo4j:5.26.32-community" in body
+
+    gcr_start = body.index(":mirror_images_short")
+    gcr = body[gcr_start:]
+    assert "!MI_HOST!/node:26.13.0-bookworm" in gcr
+    assert "/library/" not in gcr, "GCR must not receive a library/ namespace"
+
+
+def test_a_mirror_is_probed_with_a_real_manifest_request() -> None:
+    """`/v2/` answering 200 proves nothing.
+
+    Several of these proxies answer the API version endpoint and then 404 the
+    image, which surfaces minutes later as `manifest unknown`.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:probe_one\n")
+    body = text[start : start + 900]
+    assert "MIRROR_NODE" in body, "the probe does not use a real image reference"
+    assert 'if "!PROBE_STATUS!"=="200"' in body
+
+
+def test_the_dockerfile_takes_three_full_references() -> None:
+    dockerfile = (
+        SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    for name, default in (
+        ("NODE_IMAGE", "node:26.13.0-bookworm"),
+        ("PYTHON_IMAGE", "python:3.12.16-bookworm"),
+        ("NEO4J_IMAGE", "neo4j:5.26.32-community"),
+    ):
+        assert f'ARG {name}="{default}"' in dockerfile, f"{name} default changed"
+
+    froms = [l for l in dockerfile.splitlines() if l.startswith("FROM ")]
+    assert len(froms) == 4
+    for line in froms:
+        assert "${NODE_IMAGE}" in line or "${PYTHON_IMAGE}" in line or "${NEO4J_IMAGE}" in line, (
+            f"a FROM line bypasses the image arguments: {line}"
+        )
+
+    # All three must be declared before the first FROM or they are not global.
+    first_from = dockerfile.index("\nFROM ")
+    for name in ("NODE_IMAGE", "PYTHON_IMAGE", "NEO4J_IMAGE"):
+        assert dockerfile.index(f"ARG {name}") < first_from
+
+
+def test_the_mirror_override_cannot_send_an_empty_image() -> None:
+    """An empty build arg overrides the ARG default with the empty string.
+
+    `${X:-}` in the compose file would pass `""`, `FROM ${NODE_IMAGE}` would
+    become a bare `FROM`, and the build would die on a syntactically correct
+    line. The compose file therefore repeats the real default.
+    """
+    override = (SCRIPT.parents[1] / "infra" / "compose" / "compose.mirror.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "${BBCHI_MIRROR_NODE:-node:26.13.0-bookworm}" in override
+    assert "${BBCHI_MIRROR_PYTHON:-python:3.12.16-bookworm}" in override
+    assert "${BBCHI_MIRROR_NEO4J:-neo4j:5.26.32-community}" in override
+    for empty in ("${BBCHI_MIRROR_NODE:-}", "${BBCHI_MIRROR_PYTHON:-}", "${BBCHI_MIRROR_NEO4J:-}"):
+        assert empty not in override, "an empty default is a broken FROM"
+
+
+def test_the_override_file_only_passes_arguments() -> None:
+    override = SCRIPT.parents[1] / "infra" / "compose" / "compose.mirror.yaml"
+    assert override.is_file(), "the mirror override file is missing"
+    body = [
+        l for l in override.read_text(encoding="utf-8").splitlines()
+        if l.strip() and not l.lstrip().startswith("#")
+    ]
+    joined = "\n".join(body)
+    for forbidden in ("volumes:", "ports:", "environment:"):
+        assert forbidden not in joined, f"the override redefines {forbidden!r}"
+
+
+def test_a_normal_build_is_completely_unaffected() -> None:
+    """With no mirror, the four references are the ones that always shipped."""
+    dockerfile = (
+        SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    assert 'ARG NODE_IMAGE="node:26.13.0-bookworm"' in dockerfile
+    assert 'ARG PYTHON_IMAGE="python:3.12.16-bookworm"' in dockerfile
+    assert 'ARG NEO4J_IMAGE="neo4j:5.26.32-community"' in dockerfile
+    # And the wizard only adds the override when a mirror is actually chosen.
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'set COMPOSE_ARGS=-f "%COMPOSE_FILE%"' in text
+    assert 'set COMPOSE_ARGS=-f "%COMPOSE_FILE%" -f "%COMPOSE_MIRROR%"' in text
+
+
+def test_the_mirror_chooses_the_override_and_nothing_else() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:use_mirror\n")
+    body = text[start : start + 900]
+    assert 'set COMPOSE_ARGS=-f "%COMPOSE_FILE%" -f "%COMPOSE_MIRROR%"' in body
+    assert "BBCHI_MIRROR_NODE=!MIRROR_NODE!" in body
+
+
+def test_the_registry_warning_does_not_make_the_user_type_a_mirror() -> None:
+    """It was a prompt; it is now automatic with a manual override."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:registry_warning\n")
+    body = text[start : start + 900]
+    assert 'set /p "MIRROR=' not in body, (
+        "the operator should not have to type a mirror to get a working build"
+    )
+    assert "Trying mirrors automatically" in body
+
+
+def test_the_probe_url_does_not_repeat_the_host() -> None:
+    """`MIRROR_NODE` already carries the host.
+
+    Prefixing it with the host again builds `https://host/host/library/node:tag`,
+    which either 404s or, worse, answers 200 with an HTML error page and makes
+    the wizard use a mirror that does not work.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\n:probe_one\n")
+    body = text[start : start + 900]
+    assert "set \"PROBE_URL=https://!MIRROR_NODE!\"" in body
+    assert "PROBE_HOST!/!MIRROR_NODE!" not in body, "the host is added twice"

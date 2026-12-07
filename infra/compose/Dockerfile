@@ -7,6 +7,41 @@
 # Stage order is deliberate: the frontend and the LightFM wheel are built in
 # throwaway stages and only their artefacts reach the runtime image, so the
 # final image carries no Node, no compiler, and no pip cache.
+
+# ---------------------------------------------------------------------------
+# Registry base, empty by default
+#
+# `BBCHI_BASE_REGISTRY` prefixes every `FROM`. Empty means the four images come
+# from Docker Hub exactly as written, which is the normal case and the one this
+# file is reviewed against.
+#
+# It exists because Docker Hub can refuse the anonymous token request with 403
+# or 429, and then no `FROM` can resolve at all:
+#
+#   failed to solve: failed to fetch anonymous token: ... 403 Forbidden
+#   >>> FROM ${NODE_IMAGE} AS web
+#
+# A mirror is set with `docker compose -f ... -f compose.registry.yaml`, which
+# passes this argument. See `infra/compose/compose.registry.yaml` for why the
+# daemon's `registry-mirrors` setting is not enough for `docker build`.
+#
+# Each base image is a separate ARG holding the *whole* reference, because a
+# shared prefix cannot express the difference between registries:
+#
+#   Docker Hub / ArvanCloud / most pull-through caches:  registry/library/node:tag
+#   Google's mirror.gcr.io:                              mirror.gcr.io/node:tag
+#
+# `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`; the
+# `library/` namespace is dropped by some mirrors and required by others. A
+# prefix that appended itself to `node:...` produced `.../node:...` and failed
+# on ArvanCloud with a manifest-not-found, while appending `library/` to it
+# produced `.../library/node:...` and failed on GCR.
+#
+# The defaults are the exact Docker Hub references this file always used, so a
+# normal build is unchanged.
+ARG NODE_IMAGE="node:26.13.0-bookworm"
+ARG PYTHON_IMAGE="python:3.12.16-bookworm"
+ARG NEO4J_IMAGE="neo4j:5.26.32-community"
 #
 # ---------------------------------------------------------------------------
 # There is deliberately no `# syntax=docker/dockerfile:1.7` line.
@@ -33,7 +68,7 @@
 # --------------------------------------------------------------------------
 # 1. Frontend bundle (C-128, C-131)
 # --------------------------------------------------------------------------
-FROM node:26.13.0-bookworm AS web
+FROM ${NODE_IMAGE} AS web
 WORKDIR /app/apps/web
 
 # `npm ci` needs both files and refuses to run without the lock (C-131).
@@ -46,7 +81,7 @@ RUN npm run build
 # --------------------------------------------------------------------------
 # 2. LightFM wheel from the pinned upstream commit (C-130, C-180–C-183)
 # --------------------------------------------------------------------------
-FROM python:3.12.16-bookworm AS pybuild
+FROM ${PYTHON_IMAGE} AS pybuild
 
 # C-181 permits `build-essential` here and nowhere else. It is all that is
 # needed: the full `python:3.12.16-bookworm` variant already ships the CPython
@@ -85,12 +120,12 @@ RUN ROOT=$(ls -d /build/src/lightfm-*) \
 # --------------------------------------------------------------------------
 # 3. Neo4j distribution source (C-088)
 # --------------------------------------------------------------------------
-FROM neo4j:5.26.32-community AS neo4j-src
+FROM ${NEO4J_IMAGE} AS neo4j-src
 
 # --------------------------------------------------------------------------
 # 4. Runtime image
 # --------------------------------------------------------------------------
-FROM python:3.12.16-bookworm AS runtime
+FROM ${PYTHON_IMAGE} AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

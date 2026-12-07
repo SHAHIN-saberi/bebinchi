@@ -114,32 +114,67 @@ In order of what usually works:
 2. **Turn off the VPN or corporate proxy** for this build. A TLS-inspecting
    proxy is the most common cause of a 403 from the *token* endpoint, because
    it intercepts the request and Docker Hub sees something it will not serve.
-3. **Set a registry mirror.** Docker Desktop → Settings → Docker Engine, add:
+3. **Let the wizard use a mirror.** It does this by itself: when the probe
+   fails it walks a list, checks each with a real manifest request, and builds
+   through the first that answers. ArvanCloud first, because this project is
+   run from Iran; Google's cache second.
 
-   ```json
-   {
-     "registry-mirrors": ["https://mirror.gcr.io"]
-   }
+   ```
+   Trying mirrors automatically. Each one is checked before the build.
+     docker.arvancloud.ir answers.
+   Using mirror: docker.arvancloud.ir
    ```
 
-   then Apply & Restart. Any registry mirror your organisation runs will do;
-   `mirror.gcr.io` is Google's public read-through cache for Docker Hub.
-4. **Pull the four images explicitly** if you have another machine or a network
-   that works, then `docker save` / `docker load` them onto this one:
+   To pin one yourself:
 
    ```bat
-   docker pull node:26.13.0-bookworm
-   docker pull python:3.12.16-bookworm
-   docker pull neo4j:5.26.32-community
+   set BBCHI_MIRROR=docker.arvancloud.ir
+   scripts\dev_up.bat
    ```
 
-The wizard checks the token endpoint before building and prints the reason in
-one line instead of burying it, but it does not refuse to continue: cached
-images or a working mirror make the build succeed even when that probe fails.
+   **The `library/` trap.**
 
-The Dockerfile itself no longer needs the `docker/dockerfile` frontend image,
-which used to be a fifth pull and the one that failed first. See the comment at
-the top of `infra/compose/Dockerfile`.
+   The two mirrors want *different* image references and this is the part that
+   silently fails:
+
+   | Mirror | Node image |
+   |---|---|
+   | `docker.arvancloud.ir` | `docker.arvancloud.ir/library/node:26.13.0-bookworm` |
+   | `mirror.gcr.io` | `mirror.gcr.io/node:26.13.0-bookworm` |
+
+   `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`. A
+   mirror is a registry, so it is addressed by repository path and expects the
+   `library/` namespace written out; ArvanCloud returns `manifest unknown`
+   without it. GCR maps the short Docker Hub name itself and must **not**
+   receive it.
+
+   One shared prefix cannot express that difference, which is why the
+   Dockerfile takes three separate arguments — `NODE_IMAGE`, `PYTHON_IMAGE`,
+   `NEO4J_IMAGE` — holding whole references, each defaulting to the exact
+   Docker Hub name the project always used. With no mirror set, the build is
+   unchanged byte for byte.
+
+   **About `registry-mirrors`.**
+
+   Docker Desktop → Settings → Docker Engine → `registry-mirrors` affects
+   `docker pull`. It does **not** affect `docker build`: BuildKit resolves
+   `FROM` through its own path. Setting it and rebuilding sends you in a
+   circle, which is why the wizard passes the override file instead.
+
+4. **Build somewhere else and move the image.** If nothing on this machine can
+   reach a registry at all, use a machine that can:
+
+   ```bat
+   :: on the machine with access
+   docker save bbchi:0.1.0 -o bbchi.tar
+
+   :: on this machine
+   docker load -i bbchi.tar
+   docker compose -f infra\compose\compose.yaml up -d
+   ```
+
+   The compose file has `image: bbchi:0.1.0` and a working `docker load`
+   satisfies it, so no build is attempted.
 
 ### Why readiness can take a while
 

@@ -78,6 +78,8 @@ echo ======================================== >> "%LOG_FILE%"
 echo Started %DATE% %TIME% >> "%LOG_FILE%"
 echo ======================================== >> "%LOG_FILE%"
 set "COMPOSE_FILE=%ROOT%\infra\compose\compose.yaml"
+set "COMPOSE_MIRROR=%ROOT%\infra\compose\compose.mirror.yaml"
+set COMPOSE_ARGS=-f "%COMPOSE_FILE%"
 set "ENV_FILE=%ROOT%\.env"
 set "TEMPLATE=%ROOT%\.env.example"
 set "IN_CONTAINER_DATA=/var/lib/bbchi"
@@ -116,7 +118,7 @@ exit /b 1
 
 REM Single-line block form, used where one statement has to follow a test.
 :run_container
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% %*
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% %*
 exit /b %ERRORLEVEL%
 
 REM ===========================================================================
@@ -150,7 +152,7 @@ call :say "Using the existing .env, not overwritten."
 :env_ready
 call :say "Building and starting the container."
 call :say "The first build downloads images and compiles LightFM. Expect several minutes."
-docker compose -f "%COMPOSE_FILE%" up -d --build
+docker compose !COMPOSE_ARGS! up -d --build
 if errorlevel 1 goto compose_failed
 
 call :wait_ready
@@ -187,14 +189,9 @@ call :say "The full transcript is in setup-log.txt."
 pause
 exit /b 1
 
-REM Before spending minutes on a build that cannot succeed, ask Docker Hub for
-REM an anonymous pull token. That is the exact request that fails with the
-REM reported error, it takes a second, and it fails *before* the pull.
-REM
-REM A failure here is not necessarily fatal -- a machine can have the base
-REM images cached already, or route through a mirror -- so this warns and
-REM continues rather than refusing. It exists so the operator sees one clear
-REM line instead of two screens of BuildKit output that blame the Dockerfile.
+REM ---------------------------------------------------------------------------
+REM  Registry probe
+REM ---------------------------------------------------------------------------
 
 :check_registry
 set "REGISTRY_OK=1"
@@ -213,14 +210,125 @@ if "!REGISTRY_STATUS!"=="429" set "REGISTRY_WHY=rate-limited"
 if "!REGISTRY_WHY!"=="" set "REGISTRY_WHY=status-!REGISTRY_STATUS!"
 exit /b 0
 
+REM ---------------------------------------------------------------------------
+REM  Mirrors
+REM
+REM  Docker Hub answered 403 or 429, so no `FROM` can resolve. The wizard walks
+REM  a list of mirrors, uses the first one that actually serves the images, and
+REM  falls through to Docker Hub if none does.
+REM
+REM  ArvanCloud is first because this project is being run from Iran, where it
+REM  is the mirror that is reachable and fast; Google's cache is second because
+REM  it is reachable most other places.
+REM
+REM  The two need *different* reference shapes and that is the whole difficulty:
+REM
+REM    docker.arvancloud.ir/library/node:26.13.0-bookworm   needs  library/
+REM    mirror.gcr.io/node:26.13.0-bookworm                  must not have it
+REM
+REM  `node:26.13.0-bookworm` is shorthand for `docker.io/library/node:...`; a
+REM  mirror is a registry, so it expects the namespace explicitly. GCR is the
+REM  exception that maps the short name itself. One prefix cannot serve both,
+REM  so the wizard builds the three full references per mirror (see
+REM  `:mirror_images`) and passes them as build args.
+REM ---------------------------------------------------------------------------
+
 :registry_warning
-call :warn "Docker Hub is not answering pulls right now. Reason: !REGISTRY_WHY!"
-call :say "The image build needs to download four base images, so it will probably fail."
-call :say "This is not a problem with the project. Three things fix it:"
-call :say "  1. Sign in to Docker Hub in Docker Desktop. Anonymous pulls are limited and often blocked."
-call :say "  2. If you are behind a company network or a VPN, turn off the proxy or the VPN for this build."
-call :say "  3. Otherwise set a mirror in Docker Desktop: Settings, Docker Engine, registry-mirrors."
-call :say "You can continue anyway; it will be retried."
+call :warn "Docker Hub is refusing pulls right now. Reason: !REGISTRY_WHY!"
+call :say "This is not a problem with the project. It is the network between you and Docker Hub."
+call :say ""
+call :say "Trying mirrors automatically. Each one is checked before the build."
+
+REM BBCHI_MIRROR may arrive from the environment or not exist at all; under
+REM `setlocal EnableDelayedExpansion` an undefined name expands to nothing,
+REM which is the branch we want, but defining it keeps the intent obvious.
+if not defined BBCHI_MIRROR goto probe_mirrors_now
+if "!BBCHI_MIRROR!"=="" goto probe_mirrors_now
+goto mirror_from_env
+
+:probe_mirrors_now
+call :probe_mirrors
+if not "!MIRROR_HOST!"=="" goto mirror_found
+call :say "No mirror answered either. Falling back to Docker Hub; the build may still fail."
+call :say "If it does: sign in to Docker Hub in Docker Desktop, or turn off the VPN and retry."
+exit /b 0
+
+:mirror_from_env
+call :say "BBCHI_MIRROR is set, so it is used as given: !BBCHI_MIRROR!"
+call :use_mirror "!BBCHI_MIRROR!"
+exit /b 0
+
+:mirror_found
+call :say "Using mirror: !MIRROR_HOST!"
+call :use_mirror "!MIRROR_HOST!"
+exit /b 0
+
+REM Try each known mirror in order. Sets MIRROR_HOST to the first that answers
+REM a real manifest request for node, or leaves it empty.
+REM
+REM A `/v2/` ping is not enough: several of these proxies answer `200` to the
+REM API version endpoint and then `404` for the image, which is the failure the
+REM operator would otherwise see minutes later as `manifest unknown`.
+:probe_mirrors
+set "MIRROR_HOST="
+call :probe_one "docker.arvancloud.ir"
+if not "!MIRROR_HOST!"=="" exit /b 0
+call :probe_one "mirror.gcr.io"
+exit /b 0
+
+REM %1 = host, without scheme. Sets MIRROR_HOST when the node tag resolves.
+:probe_one
+set "PROBE_HOST=%~1"
+call :mirror_images "!PROBE_HOST!"
+REM MIRROR_NODE already starts with the host, so the scheme is the only thing
+REM to add. Building it from PROBE_HOST again would produce
+REM `https://host/host/library/node:tag`.
+set "PROBE_URL=https://!MIRROR_NODE!"
+curl -s -o NUL -w "%%{http_code}" --max-time 15 "!PROBE_URL!" > "%TEMP%\bbchi_probe.txt" 2>nul
+set "PROBE_STATUS="
+set /p PROBE_STATUS=<"%TEMP%\bbchi_probe.txt"
+del "%TEMP%\bbchi_probe.txt" >nul 2>&1
+if "!PROBE_STATUS!"=="200" set "MIRROR_HOST=!PROBE_HOST!"
+if "!PROBE_STATUS!"=="200" call :say "  !PROBE_HOST! answers."
+if not "!PROBE_STATUS!"=="200" call :say "  !PROBE_HOST! did not answer, status !PROBE_STATUS!."
+exit /b 0
+
+REM %1 = mirror host. Sets MIRROR_NODE, MIRROR_PYTHON, MIRROR_NEO4J to the three
+REM full references that mirror expects.
+REM
+REM GCR maps the short Docker Hub name itself, so it takes `node:tag`. Every
+REM other registry is addressed by repository path and needs `library/`, which
+REM is where Docker Hub keeps its official images.
+:mirror_images
+set "MI_HOST=%~1"
+if "!MI_HOST!"=="mirror.gcr.io" goto mirror_images_short
+set "MIRROR_NODE=!MI_HOST!/library/node:26.13.0-bookworm"
+set "MIRROR_PYTHON=!MI_HOST!/library/python:3.12.16-bookworm"
+set "MIRROR_NEO4J=!MI_HOST!/library/neo4j:5.26.32-community"
+exit /b 0
+
+:mirror_images_short
+set "MIRROR_NODE=!MI_HOST!/node:26.13.0-bookworm"
+set "MIRROR_PYTHON=!MI_HOST!/python:3.12.16-bookworm"
+set "MIRROR_NEO4J=!MI_HOST!/neo4j:5.26.32-community"
+exit /b 0
+
+REM %1 = mirror host, bare or with scheme. Sets the three BBCHI_MIRROR_*
+REM variables and adds the override file to COMPOSE_ARGS.
+:use_mirror
+set "USE_HOST=%~1"
+if "!USE_HOST:~0,8!"=="https://" set "USE_HOST=!USE_HOST:~8!"
+if "!USE_HOST:~0,7!"=="http://" set "USE_HOST=!USE_HOST:~7!"
+if "!USE_HOST:~-1!"=="/" set "USE_HOST=!USE_HOST:~0,-1!"
+
+call :mirror_images "!USE_HOST!"
+set "BBCHI_MIRROR_NODE=!MIRROR_NODE!"
+set "BBCHI_MIRROR_PYTHON=!MIRROR_PYTHON!"
+set "BBCHI_MIRROR_NEO4J=!MIRROR_NEO4J!"
+set COMPOSE_ARGS=-f "%COMPOSE_FILE%" -f "%COMPOSE_MIRROR%"
+call :say "Base images will come from !USE_HOST!"
+call :say "  !MIRROR_NODE!"
+call :say "This affects this run only. To make it permanent, set BBCHI_MIRROR in your environment."
 exit /b 0
 
 REM ===========================================================================
@@ -333,7 +441,7 @@ exit /b 0
 :wait_failed
 del "%TEMP%\bbchi_health.txt" >nul 2>&1
 call :warn "The service did not become ready in 180 s. Last container logs:"
-docker compose -f "%COMPOSE_FILE%" logs --tail 40 %APP_SERVICE%
+docker compose !COMPOSE_ARGS! logs --tail 40 %APP_SERVICE%
 call :die "Startup failed. Fix the cause above and run this file again."
 call :say "Runbook section 1 covers the known first-run failures."
 call :say "The full transcript of this run is in setup-log.txt next to the repository."
@@ -373,7 +481,7 @@ set "BBCHI_ADMIN_EMAIL="
 set "BBCHI_ADMIN_PASSWORD="
 if not "!ADMIN_RESULT!"=="0" goto admin_stage_failed
 
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python apps/api/manage.py bootstrap_admin < "%TEMP%\bbchi_admin.txt"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python apps/api/manage.py bootstrap_admin < "%TEMP%\bbchi_admin.txt"
 set "ADMIN_RESULT=!ERRORLEVEL!"
 
 REM The staging file holds a live password. Overwrite the bytes, then delete,
@@ -438,8 +546,8 @@ REM %1 = host path, %2 = name in the container. Sets PUSHED_PATH.
 :push_in
 set "PUSHED_PATH="
 if not exist "%~1" goto push_missing
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% mkdir -p "%IN_CONTAINER_DATA%/incoming" >nul 2>&1
-docker compose -f "%COMPOSE_FILE%" cp "%~1" "%APP_SERVICE%:%IN_CONTAINER_DATA%/incoming/%~2" >nul 2>&1
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% mkdir -p "%IN_CONTAINER_DATA%/incoming" >nul 2>&1
+docker compose !COMPOSE_ARGS! cp "%~1" "%APP_SERVICE%:%IN_CONTAINER_DATA%/incoming/%~2" >nul 2>&1
 if errorlevel 1 goto push_failed
 set "PUSHED_PATH=%IN_CONTAINER_DATA%/incoming/%~2"
 exit /b 0
@@ -456,7 +564,7 @@ REM %1 = container path, %2 = host path.
 :pull_out
 if exist "%~2\" rmdir /s /q "%~2" >nul 2>&1
 if exist "%~2" del /q "%~2" >nul 2>&1
-docker compose -f "%COMPOSE_FILE%" cp "%APP_SERVICE%:%~1" "%~2" >nul 2>&1
+docker compose !COMPOSE_ARGS! cp "%APP_SERVICE%:%~1" "%~2" >nul 2>&1
 if errorlevel 1 call :warn "Could not copy back %~1. It may not have been written."
 exit /b 0
 
@@ -487,7 +595,7 @@ exit /b 0
 call :say "Collecting the Wikidata seed."
 call :say "Writes a capped pilot sample under datasets\raw\wikidata. CC0."
 call :say "This talks to query.wikidata.org and takes a few minutes."
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python google_drive/collect_wikidata_seed.py
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python google_drive/collect_wikidata_seed.py
 if errorlevel 1 goto wikidata_failed
 call :pull_out "%IN_CONTAINER_DATA%/datasets/raw/wikidata" "%ROOT%\datasets\raw\wikidata"
 call :say "Seed copied to datasets\raw\wikidata\"
@@ -526,7 +634,7 @@ goto import_run
 call :warn "No labels file. QIDs carry the genres; unnamed values go to review."
 
 :import_run
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/import_catalogue.py --seed "!SEED_IN!" !LABELS_ARG! --out "%IN_CONTAINER_DATA%/data/derived/catalogue.json"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/import_catalogue.py --seed "!SEED_IN!" !LABELS_ARG! --out "%IN_CONTAINER_DATA%/data/derived/catalogue.json"
 if errorlevel 1 goto import_failed
 call :pull_out "%IN_CONTAINER_DATA%/data/derived" "%ROOT%\data\derived"
 call :pull_out "%IN_CONTAINER_DATA%/data/review" "%ROOT%\data\review"
@@ -554,7 +662,7 @@ if "!CATALOGUE!"=="" goto load_no_catalogue
 
 call :push_in "!CATALOGUE!" catalogue.json
 if errorlevel 1 exit /b 1
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/load_catalogue.py --catalogue "!PUSHED_PATH!"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/load_catalogue.py --catalogue "!PUSHED_PATH!"
 if errorlevel 1 goto load_failed
 call :say "Titles are now readable through the same query the API uses."
 exit /b 0
@@ -590,17 +698,17 @@ call :push_in "%ROOT%\data\derived\catalogue.json" catalogue.json
 if errorlevel 1 exit /b 1
 set "CAT_IN=!PUSHED_PATH!"
 
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/prepare_movielens.py --ratings "!RATINGS_IN!" --out "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/prepare_movielens.py --ratings "!RATINGS_IN!" --out "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
 if errorlevel 1 goto train_prepare_failed
 call :pull_out "%IN_CONTAINER_DATA%/data/raw/interactions.csv" "%ROOT%\data\raw\interactions.csv"
 
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/build_models.py --catalogue "!CAT_IN!"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/build_models.py --catalogue "!CAT_IN!"
 if errorlevel 1 goto train_build_failed
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/train_stage1.py --interactions "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/train_stage1.py --interactions "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
 if errorlevel 1 goto train_stage1_failed
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/train_stage2.py --interactions "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/train_stage2.py --interactions "%IN_CONTAINER_DATA%/data/raw/interactions.csv"
 if errorlevel 1 goto train_stage2_failed
-docker compose -f "%COMPOSE_FILE%" exec -T %APP_SERVICE% python scripts/build_models.py --check
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% python scripts/build_models.py --check
 call :say "Trained. models\ is a named volume, so it survives a rebuild of the image."
 exit /b 0
 
