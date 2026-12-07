@@ -241,15 +241,16 @@ REM ---------------------------------------------------------------------------
 call :warn "Docker Hub refused the pull. Reason: !REGISTRY_WHY!"
 call :say "This is not a problem with the project."
 
-REM A 403 from the *token* endpoint that does not change when the VPN is
-REM toggled is almost never a routing problem. Anonymous pulls answer 200; a
-REM 403 with a valid scope usually means this machine is sending stale Docker
-REM Hub credentials -- the ones Docker Desktop keeps after an account was
-REM signed out of, a password changed, or a token expired. That is worth
-REM saying up front because the operator's instinct is to fight the network.
+REM A 403 that does not change when the VPN is toggled is local, not a
+REM routing problem. It is *not* a sign-in problem either: the failing request
+REM is the one for an **anonymous** token, which BuildKit makes precisely when
+REM it has no credentials and is not willing to send any. `docker logout` does
+REM not change it, and advising a credential reset sent one operator after a
+REM fault that was not there. The local causes are the daemon's registry
+REM mirrors and a TLS-inspecting proxy; `:run_local_checks` names both, then
+REM gets out of the way and builds through a mirror.
 if not "!REGISTRY_WHY!"=="forbidden" goto registry_warning_network
-call :say "A 403 that survives turning the VPN off is usually stale Docker Hub credentials."
-call :run_login_check
+call :run_local_checks
 
 :registry_warning_network
 call :say "Trying mirrors automatically. Each one is checked with a real image request."
@@ -360,32 +361,24 @@ if "!PROBE_STATUS!"=="401" set "PROBE_OK=1"
 if "!PROBE_STATUS!"=="000" set "PROBE_OK=0"
 exit /b 0
 
-REM Report what Docker Desktop is signed in as, and offer to clear stale
-REM credentials. `docker logout` is safe and reversible: it only removes the
-REM cached token from this machine, and a later `docker login` restores it.
-:run_login_check
-set "DOCKER_LOGIN_LINE="
-for /f "usebackq delims=" %%L in (`docker info --format "{{.Username}}" 2^>nul`) do set "DOCKER_LOGIN_LINE=%%L"
-if "!DOCKER_LOGIN_LINE!"=="" goto login_check_anonymous
-call :say "Docker Desktop is signed in as: !DOCKER_LOGIN_LINE!"
-call :say "If that account is wrong or its password changed, the token it sends is refused."
-goto login_check_offer
+REM Name the two local causes of a 403 on the anonymous token endpoint.
+REM
+REM Neither is changed by the VPN, which is exactly why the wizard mentions
+REM them: the operator's instinct is to fight the network, and the report that
+REM produced this check had the wizard's own probe succeeding against the same
+REM host that the build then failed to reach.
+:run_local_checks
+set "MIRRORS_LINE="
+for /f "usebackq delims=" %%L in (`docker info --format "{{json .RegistryConfig.Mirrors}}" 2^>nul`) do set "MIRRORS_LINE=%%L"
+if "!MIRRORS_LINE!"=="" goto local_checks_proxy
+if "!MIRRORS_LINE!"=="[]" goto local_checks_proxy
+call :say "Docker Desktop has registry mirrors: !MIRRORS_LINE!"
+call :say "Those are pull mirrors. BuildKit resolves FROM against the registry in the"
+call :say "image name and does not consult them, so they do not fix this."
 
-:login_check_anonymous
-call :say "Docker Desktop is not signed in to Docker Hub at all."
-call :say "Anonymous pulls are the ones that get rate-limited and blocked."
-
-:login_check_offer
-call :say ""
-set "LOGOUT_ANSWER="
-set /p "LOGOUT_ANSWER=Clear the stored Docker Hub login now? It is reversible and often the fix [y/N]: "
-if /i not "!LOGOUT_ANSWER!"=="y" exit /b 0
-call :say "Running: docker logout"
-REM `<nul` because `docker logout` prompts for a registry when it cannot infer
-REM one, and on a redirected stdin it would consume the wizard's next answer.
-docker logout <nul >nul 2>&1
-call :say "Cleared. Run this file again; if it still fails, sign in with: docker login"
-call :say "The wizard will continue either way."
+:local_checks_proxy
+call :say "If the build fails again, the remaining local cause is a proxy that"
+call :say "inspects TLS: Docker Desktop, Settings, Resources, Proxies."
 exit /b 0
 
 REM %1 = mirror host, bare or with scheme. Sets the three BBCHI_MIRROR_*

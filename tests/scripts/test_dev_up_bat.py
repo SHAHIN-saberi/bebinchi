@@ -701,25 +701,34 @@ def test_say_with_an_empty_argument_prints_a_blank_line() -> None:
     )
 
 
-def test_a_403_that_survives_the_vpn_points_at_stale_credentials() -> None:
-    """Toggling the VPN changed nothing, which rules the network out.
+def test_a_403_that_survives_the_vpn_is_diagnosed_locally() -> None:
+    """The failing request is for an *anonymous* token.
 
-    Anonymous pulls answer `200` from the token endpoint. A `403` with a valid
-    scope, unchanged by VPN, is usually this machine sending stale Docker Hub
-    credentials: a signed-out account, a changed password, an expired token.
-    The operator's instinct is to fight the network, so the wizard says this
-    and offers the reversible fix before the build.
+    That is BuildKit asking for a token when it has no credentials and will
+    not send any, so the 403 is not about who is signed in. Advising
+    `docker logout` would send the operator after a fault that does not
+    exist; the local causes are the daemon's registry mirrors (which BuildKit
+    does not consult for `FROM`) and a TLS-inspecting proxy.
     """
     text = SCRIPT.read_text(encoding="utf-8")
     start = text.index("\n:registry_warning\n")
-    body = text[start : start + 1500]
-    assert "stale Docker Hub credentials" in body
-    assert ":run_login_check" in body
+    body = text[start : start + 1200]
+    assert "anonymous" in body
+    assert ":run_local_checks" in body
 
-    fix = text[text.index("\n:run_login_check\n") : text.index("\n:use_mirror\n")]
-    assert "docker info --format" in fix, "the wizard does not report the signed-in account"
-    assert "docker logout" in fix, "the wizard does not offer to clear stale credentials"
-    # `docker logout` prompts on a redirected stdin and would eat the next answer.
-    assert "docker logout <nul" in fix
-    # And it must be opt-in, not something that silently changes the machine.
-    assert 'set /p "LOGOUT_ANSWER=' in fix
+    checks = text[text.index("\n:run_local_checks\n") : text.index("\n:use_mirror\n")]
+    assert "RegistryConfig.Mirrors" in checks
+    assert "does not consult them" in checks, (
+        "the wizard must say that pull mirrors do not apply to a build"
+    )
+    assert "Proxies" in checks
+
+    # A credential reset is the wrong advice for an anonymous token request.
+    # The phrase may appear in a comment saying so; no such command may run.
+    commands = [
+        line.strip()
+        for line in text.splitlines()
+        if not line.strip().upper().startswith("REM")
+    ]
+    assert not any(c.lower().startswith("docker logout") for c in commands)
+    assert ":run_login_check" not in text
