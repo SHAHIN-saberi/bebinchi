@@ -133,6 +133,37 @@ REM ===========================================================================
 where docker >nul 2>&1
 if errorlevel 1 goto no_docker
 
+REM A full run downloads images, builds LightFM, waits for readiness, asks for
+REM an administrator and then offers the data menu. Someone who ran this
+REM yesterday and only wants to train a model should not sit through all of
+REM it. `--inner` is the console relaunch and is not a choice; every other
+REM argument is passed straight through so `dev_up.bat 1` does one thing.
+if "%~1"=="--inner" goto main_stage
+if not "%~1"=="" goto main_stage
+
+:main_choose
+call :say ""
+call :say "What do you want to do?"
+echo   1^) Full setup      build, wait for ready, create the admin
+echo   2^) Start only      use the image already built, wait for ready
+echo   3^) Rebuild         re-run the build, then start and wait
+echo   4^) Data menu       the app is already running
+echo   5^) Status and logs show what is running and why it is not ready
+echo   6^) Quit
+set "STAGE="
+set /p "STAGE=Choice, default 1: "
+if "!STAGE!"=="" set "STAGE=1"
+if "!STAGE!"=="1" goto main_stage
+if "!STAGE!"=="2" goto stage_start
+if "!STAGE!"=="3" goto stage_rebuild
+if "!STAGE!"=="4" goto stage_data
+if "!STAGE!"=="5" goto stage_status
+if "!STAGE!"=="6" exit /b 0
+call :warn "Not a menu option. Nothing was run."
+goto main_choose
+
+:main_stage
+
 REM `docker info` is the only reliable way to tell "installed" from "running".
 REM A stopped Docker Desktop makes every later compose call hang for about a
 REM minute and then fail with a socket error that never mentions Docker.
@@ -142,16 +173,12 @@ if errorlevel 1 goto docker_stopped
 docker compose version >nul 2>&1
 if errorlevel 1 goto no_compose
 
-call :check_registry
-if "!REGISTRY_OK!"=="0" call :registry_warning
-
-if exist "%ENV_FILE%" goto env_exists
-call :write_env
+REM The env file and the mirror probe are only needed by a path that builds or
+REM starts something. `Status and logs` and `Quit` must not leave a new `.env`
+REM behind or spend twelve seconds probing a registry they will not use.
+call :prepare_build
 if errorlevel 1 exit /b 1
 goto env_ready
-
-:env_exists
-call :say "Using the existing .env, not overwritten."
 
 :env_ready
 call :say "Building and starting the container."
@@ -166,6 +193,63 @@ call :say "Ready: http://127.0.0.1:%APP_PORT%/"
 call :ask_admin
 call :run_menu
 call :say "Open http://127.0.0.1:%APP_PORT%/ and sign in."
+exit /b 0
+
+:prepare_build
+call :check_registry
+if "!REGISTRY_OK!"=="0" call :registry_warning
+if exist "%ENV_FILE%" goto prepare_env_exists
+call :write_env
+if errorlevel 1 exit /b 1
+exit /b 0
+
+:prepare_env_exists
+call :say "Using the existing .env, not overwritten."
+exit /b 0
+
+:stage_start
+REM No build, and no registry probe either. Both exist to get images; an image
+REM that is already built needs neither, and the probe alone costs up to 12 s.
+call :say "Starting the existing image without rebuilding."
+docker compose !COMPOSE_ARGS! up -d
+if errorlevel 1 goto compose_failed
+call :wait_ready
+if errorlevel 1 exit /b 1
+call :say "Ready: http://127.0.0.1:%APP_PORT%/"
+call :run_menu
+exit /b 0
+
+:stage_rebuild
+call :prepare_build
+if errorlevel 1 exit /b 1
+call :say "Rebuilding. Layer cache is kept, so unchanged steps are not repeated."
+docker compose !COMPOSE_ARGS! up -d --build
+if errorlevel 1 goto compose_failed
+call :wait_ready
+if errorlevel 1 exit /b 1
+call :say "Ready: http://127.0.0.1:%APP_PORT%/"
+call :run_menu
+exit /b 0
+
+:stage_data
+REM `docker compose exec` is the real test: it fails when nothing is running,
+REM and it needs no parsing of container names or `ps` output formats.
+docker compose !COMPOSE_ARGS! exec -T %APP_SERVICE% true >nul 2>&1
+if errorlevel 1 goto stage_data_not_running
+call :run_menu
+exit /b 0
+
+:stage_data_not_running
+call :warn "The container is not running, so the data steps cannot reach it."
+call :say "Run option 1 or 2 from the first menu."
+exit /b 1
+
+:stage_status
+call :say "Container state:"
+docker compose !COMPOSE_ARGS! ps
+call :say "Last 40 log lines:"
+docker compose !COMPOSE_ARGS! logs --tail 40 %APP_SERVICE%
+call :say "The same output is in setup-log.txt."
 exit /b 0
 
 :no_docker

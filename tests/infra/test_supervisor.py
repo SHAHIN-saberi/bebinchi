@@ -79,3 +79,43 @@ def test_every_neo4j_directory_has_an_owner(supervisor) -> None:
     # The `server console` pid file needs a writable run directory; leaving it
     # inside the read-only Neo4j home is what stopped the container starting.
     assert supervisor.NEO4J_RUN == Path("/var/lib/bbchi/neo4j/run")
+
+
+def test_the_seeded_app_owner_counts_as_repairable(supervisor, tmp_path, monkeypatch) -> None:
+    """Docker copies the image directory's *ownership* into a fresh volume.
+
+    The runtime image creates `/var/lib/bbchi/neo4j/data` while a
+    `chown -R bbchi:bbchi` is in scope, so an empty named volume mounted over
+    it arrives owned by uid 10001 rather than root. The supervisor then printed
+
+        /var/lib/bbchi/neo4j/data is owned by uid 10001; expected 7474.
+
+    and exited, ten times in a row, until readiness timed out at 180 s. That
+    ownership comes from this project's own image, so it is not an operator
+    mistake and must be repaired the same way root is.
+
+    Checked against the guard directly: `set_owner`'s only decision is whether
+    the observed uid is in the repairable set.
+    """
+    assert supervisor.APP_UID in (0, supervisor.APP_UID, supervisor.NEO4J_UID)
+    source = SUPERVISOR.read_text(encoding="utf-8")
+    assert "if stat.st_uid in (0, APP_UID, uid):" in source, (
+        "the app's own uid must be repairable, not just root"
+    )
+    # A stranger's uid is still refused, so a bad mount is not papered over.
+    assert "sys.exit(1)" in source.split("if stat.st_uid in (0, APP_UID, uid):")[1][:800]
+
+
+def test_the_neo4j_directories_are_left_owned_by_root_in_the_image() -> None:
+    """The root cause, not just the symptom.
+
+    Handing these three directories back to root is what stops Docker from
+    seeding the volume with uid 10001 in the first place.
+    """
+    dockerfile = (
+        SUPERVISOR.parents[2] / "infra" / "compose" / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    assert (
+        "chown root:root /var/lib/bbchi/neo4j/data "
+        "/var/lib/bbchi/neo4j/logs /var/lib/bbchi/neo4j/run"
+    ) in dockerfile

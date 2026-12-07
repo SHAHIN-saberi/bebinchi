@@ -405,19 +405,60 @@ def test_the_dockerfile_needs_no_frontend_image() -> None:
         )
 
 
-def test_the_dockerfile_uses_nothing_that_needs_a_frontend() -> None:
-    """If the directive is ever restored, this is why it is not needed."""
+def test_the_dockerfile_uses_nothing_that_needs_the_external_frontend() -> None:
+    """The built-in frontend is enough for cache mounts; the external one is not.
+
+    `RUN --mount` is Dockerfile syntax 1.2 and ships inside BuildKit's bundled
+    frontend, which is what Docker Desktop has used since 2022. It does *not*
+    require `# syntax=docker/dockerfile:1` -- that directive is only needed to
+    pick up syntax newer than the bundled version, or for labs features such
+    as `--network`.
+
+    The two were once conflated here and cache mounts were banned outright.
+    The actual constraint is only the directive, because it pulls
+    `docker/dockerfile` from Docker Hub before the file is read. The flag that
+    would genuinely break a build is `--network`, which is still refused.
+    """
     dockerfile = (SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile").read_text(
         encoding="utf-8"
     )
-    for feature in ("--mount=", "COPY --link", "RUN --link", "--network="):
+    for feature in ("COPY --link", "RUN --link", "--network="):
         for number, line in enumerate(dockerfile.splitlines(), 1):
             if line.lstrip().startswith("#"):
                 continue
             assert feature not in line, (
-                f"line {number}: {feature!r} requires a build frontend; if that is "
-                "added on purpose, restore the `# syntax=` line and note the extra pull"
+                f"line {number}: {feature!r} requires a newer Dockerfile frontend "
+                "than the one bundled with BuildKit"
             )
+
+
+def test_slow_downloads_go_through_cache_mounts() -> None:
+    """A rebuild must not re-download apt and pip packages.
+
+    The reported build spent 1005 s, nearly all of it fetching base image
+    layers and package archives. Layer caching already covers the unchanged
+    case; a cache mount is what survives a change to `requirements.txt`, which
+    otherwise invalidates the layer and refetches every wheel and .deb.
+
+    The apt caches need `sharing=locked`: two concurrent builds writing the
+    same apt lists corrupt them.
+    """
+    dockerfile = (SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "target=/root/.cache/pip" in dockerfile
+    assert "target=/root/.npm" in dockerfile
+    apt_mounts = [
+        line for line in dockerfile.splitlines() if "target=/var/cache/apt" in line
+    ]
+    assert len(apt_mounts) == 2, "both apt install steps should cache archives"
+    for line in apt_mounts:
+        assert "sharing=locked" in line, "concurrent apt caches must be serialised"
+    # `--no-cache-dir` would defeat the mount it sits next to.
+    for number, line in enumerate(dockerfile.splitlines(), 1):
+        assert "pip install --no-cache-dir" not in line, (
+            f"line {number}: --no-cache-dir discards the pip cache mount"
+        )
 
 
 def test_the_wizard_checks_the_registry_before_building() -> None:
@@ -427,10 +468,21 @@ def test_the_wizard_checks_the_registry_before_building() -> None:
     assert "auth.docker.io/token" in text, "the probe does not hit the endpoint that fails"
     assert ":registry_warning" in text, "a failed probe says nothing"
 
-    # It has to run before the build, or it is pointless.
-    check = text.index("call :check_registry")
-    build = text.index("up -d --build")
-    assert check < build, "the registry check runs after the build"
+    # It has to run before the build, or it is pointless. That ordering now
+    # lives in the call graph rather than in line numbers: the probe is inside
+    # `:prepare_build`, which every build path calls first.
+    prepare = text[text.index("\n:prepare_build\n") : text.index("\n:stage_start\n")]
+    assert "call :check_registry" in prepare
+    assert "call :write_env" in prepare
+    assert "call :prepare_build" in text
+    # Nothing may build before it is called.
+    for label in (":main_stage", ":stage_rebuild"):
+        body = text[text.index(f"\n{label}\n") :]
+        body = body[: body.index("\n:")] if "\n:" in body else body
+        if "up -d --build" in body:
+            assert body.index("call :prepare_build") < body.index("up -d --build"), (
+                f"{label} builds before preparing the .env and the mirror"
+            )
 
     # The probe must not be fatal: a mirror, or cached images, still work.
     start = text.index("\n:registry_warning\n")
@@ -801,3 +853,47 @@ def test_a_405_on_head_is_retried_with_get() -> None:
     body = text[text.index("\n:probe_path\n") : text.index("\n:probe_ok\n")]
     assert 'if not "!PROBE_STATUS!"=="405" goto probe_path_check' in body
     assert "curl -s -o NUL" in body, "the retry must use GET, not HEAD"
+
+
+def test_the_wizard_offers_a_stage_menu() -> None:
+    """A full run rebuilds and recompiles everything, every time.
+
+    Someone who ran the wizard yesterday and only wants the container up, or
+    only wants to train a model, should not pay 1005 s for base image layers
+    and a LightFM build. The first question is therefore what to do, and the
+    "start only" path must not pass `--build`.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:main_choose\n") : text.index("\n:main_stage\n")]
+    for option in ("Full setup", "Start only", "Rebuild", "Data menu", "Status and logs", "Quit"):
+        assert option in body, f"the stage menu does not offer {option!r}"
+
+
+def test_start_only_does_not_rebuild() -> None:
+    """`--build` is the expensive word, and it must not be on this path."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:stage_start\n") : text.index("\n:stage_rebuild\n")]
+    assert "up -d" in body
+    assert "--build" not in body, "start-only must reuse the existing image"
+    assert "--no-build" not in body, "that is not a docker compose flag"
+    # Rebuilding is its own option, and that one does pass --build.
+    rebuild = text[text.index("\n:stage_rebuild\n") : text.index("\n:stage_data\n")]
+    assert "--build" in rebuild
+
+
+def test_the_data_menu_is_never_offered_against_a_dead_container() -> None:
+    """Every data step runs `docker compose exec`, which hangs or fails.
+
+    `exec` is the honest test: it fails when nothing is running and it needs
+    no parsing of `ps` output or container-name formats.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("\n:stage_data\n") : text.index("\n:stage_status\n")]
+    assert "exec -T" in body
+    assert ":stage_data_not_running" in body
+
+
+def test_the_stage_menu_can_be_skipped_by_argument() -> None:
+    """`dev_up.bat 1` still does a full setup with no prompt."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'if not "%~1"=="" goto main_stage' in text

@@ -73,7 +73,8 @@ WORKDIR /app/apps/web
 
 # `npm ci` needs both files and refuses to run without the lock (C-131).
 COPY apps/web/package.json apps/web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund
 
 COPY apps/web/ ./
 RUN npm run build
@@ -87,13 +88,17 @@ FROM ${PYTHON_IMAGE} AS pybuild
 # needed: the full `python:3.12.16-bookworm` variant already ships the CPython
 # headers (`Python.h`) that a Cython extension compiles against, and its `gcc`
 # pulls in `libgomp` for the OpenMP extension.
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+     rm -f /etc/apt/apt.conf.d/docker-clean \
+ && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
+ && apt-get update \
  && apt-get install -y --no-install-recommends build-essential \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 COPY infra/compose/requirements-build.txt ./
-RUN pip install --no-cache-dir -r requirements-build.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements-build.txt
 
 # C-182: fetch the 1.17 release archive pinned to its commit with **Python's
 # standard library** — no `git`, no `curl`, and no new package for the fetch.
@@ -141,7 +146,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # `/var/lib/bbchi` is created **before** the Neo4j copy and owned by `bbchi`:
 # the official image puts `/var/lib/neo4j/data` and `/logs` there, and a
 # read-only copy of them must not be writable by the runtime user.
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+     rm -f /etc/apt/apt.conf.d/docker-clean \
+ && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
+ && apt-get update \
  && apt-get install -y --no-install-recommends openjdk-17-jre-headless \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 bbchi \
@@ -181,12 +189,14 @@ RUN printf '%s\n' \
 WORKDIR /app
 
 COPY infra/compose/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements.txt
 
 # numpy/scipy/scikit-learn arrive as wheels from `requirements.txt` above;
 # LightFM is built against those same pinned versions in the pybuild stage.
 COPY --from=pybuild /build/wheel/*.whl /tmp/wheels/
-RUN pip install --no-cache-dir --no-deps /tmp/wheels/*.whl && rm -rf /tmp/wheels
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --no-deps /tmp/wheels/*.whl && rm -rf /tmp/wheels
 
 COPY apps/api ./apps/api
 COPY scripts ./scripts
@@ -207,7 +217,15 @@ COPY --from=web /app/apps/web/dist ./apps/web/dist
 # the seed, catalogue and review files under it. The image default is root, so
 # without this the collector dies with EACCES on its own output directory.
 RUN chmod +x infra/runtime/supervisor.py infra/runtime/healthcheck.py \
- && chown -R bbchi:bbchi /var/lib/bbchi /app
+ && chown -R bbchi:bbchi /var/lib/bbchi /app \
+ && chown root:root /var/lib/bbchi/neo4j/data /var/lib/bbchi/neo4j/logs /var/lib/bbchi/neo4j/run
+
+# The three Neo4j directories are handed back to root on purpose. Docker seeds
+# an empty named volume from the image directory's contents *and ownership*;
+# leaving them owned by bbchi handed the volume to uid 10001, and the
+# supervisor then refused to start with "owned by uid 10001; expected 7474".
+# Root is the one owner it repairs without asking, so the volume arrives as
+# root and is chowned to 7474 at startup, which is the documented path.
 
 # Only the application port is published (§16.3). Bolt stays on loopback.
 EXPOSE 8000

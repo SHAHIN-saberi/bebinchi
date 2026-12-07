@@ -16,6 +16,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$ROOT/infra/compose/compose.yaml"
+COMPOSE_MIRROR="$ROOT/infra/compose/compose.mirror.yaml"
 ENV_FILE="$ROOT/.env"
 APP_PORT="${APP_PORT:-8000}"
 
@@ -26,50 +27,159 @@ die()  { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH."
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not available."
 
-if [[ -f "$ENV_FILE" ]]; then
-  say "Using the existing .env (not overwritten)."
-else
-  say "Creating .env with fresh secrets."
-  secret_key="$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
-  graph_password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-  python3 - "$ROOT/.env.example" "$ENV_FILE" "$secret_key" "$graph_password" <<'PY'
-import sys
-from pathlib import Path
-
-template, target, secret_key, graph_password = sys.argv[1:5]
-lines = []
-for line in Path(template).read_text(encoding="utf-8").splitlines():
-    if line.startswith("BBCHI_SECRET_KEY="):
-        line = f"BBCHI_SECRET_KEY={secret_key}"
-    elif line.startswith("BBCHI_NEO4J_PASSWORD="):
-        line = f"BBCHI_NEO4J_PASSWORD={graph_password}"
-    lines.append(line)
-Path(target).write_text("\n".join(lines) + "\n", encoding="utf-8")
-PY
-  chmod 600 "$ENV_FILE"
-  say ".env written with mode 600."
-fi
-
-say "Building and starting the container (the first build downloads images)."
-docker compose -f "$COMPOSE_FILE" up -d --build
-
-say "Waiting for /health/ready (up to 180 s)."
-deadline=$((SECONDS + 180))
-ready=0
-while (( SECONDS < deadline )); do
-  body="$(curl -fsS "http://127.0.0.1:${APP_PORT}/health/ready" 2>/dev/null || true)"
-  if [[ "$body" == *'"status": "ready"'* || "$body" == *'"status":"ready"'* ]]; then
-    ready=1
-    break
+prepare_build() {
+  if [[ -f "$ENV_FILE" ]]; then
+    say "Using the existing .env (not overwritten)."
+  else
+    say "Creating .env with fresh secrets."
+    python3 "$ROOT/scripts/_write_env.py" "$ROOT/.env.example" "$ENV_FILE" \
+      || die "Could not write .env."
+    say ".env written with mode 600."
   fi
-  sleep 2
-done
+}
 
-if (( ready == 0 )); then
-  warn "The service did not become ready in 180 s. Last container logs:"
-  docker compose -f "$COMPOSE_FILE" logs --tail 40 app || true
-  die "Startup failed. Fix the cause above and rerun this script."
+# --- Base images -------------------------------------------------------------
+#
+# Docker Hub answers 403 to a large part of the world, and a 403 from the
+# *anonymous* token endpoint stops every `FROM`. The Windows wizard grew a
+# mirror chain for this; this one never did, so the same repository failed here
+# and succeeded there. Same chain, same references.
+#
+# Order is by what serves these pinned tags:
+#   docker.iranserver.com   full proxy, has every tag
+#   docker.arvancloud.ir    lazy cache: has python, lags on node/neo4j patches
+#   mirror.gcr.io           accurate, but filtered from Iran
+#
+# All three take `library/`. `<host>/v2/library/node/manifests/<tag>` is the
+# path a registry serves; `/v2/node/...` is a 404 on GCR too, so there is no
+# special case for it.
+MIRRORS=("docker.iranserver.com" "docker.arvancloud.ir" "mirror.gcr.io")
+PROBE_IMAGES=("library/node 26.13.0-bookworm" "library/python 3.12.16-bookworm"
+              "library/neo4j 5.26.32-community")
+
+# A mirror is usable only when it serves *all three*. One with node but not
+# neo4j fails minutes into the build, on the third FROM, with a manifest
+# unknown that names no host. Prints the first missing repository and fails.
+mirror_serves_all() {
+  local host="$1" repo tag status
+  for image in "${PROBE_IMAGES[@]}"; do
+    read -r repo tag <<<"$image"
+    status="$(curl -s -I -o /dev/null -w '%{http_code}' --max-time 15 \
+      "https://${host}/v2/${repo}/manifests/${tag}" 2>/dev/null || true)"
+    # 200 is an index, 401 is a token challenge: both healthy. A registry that
+    # refuses HEAD (405) is retried with GET rather than thrown away.
+    if [[ "$status" == "405" ]]; then
+      status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+        -H 'Accept: application/vnd.oci.image.index.v1+json' \
+        "https://${host}/v2/${repo}/manifests/${tag}" 2>/dev/null || true)"
+    fi
+    if [[ "$status" != "200" && "$status" != "401" ]]; then
+      printf '%s' "$repo"
+      return 1
+    fi
+  done
+  return 0
+}
+
+compose_args=(-f "$COMPOSE_FILE")
+
+resolve_images() {
+  local chosen="" host missing hub
+  if [[ -n "${BBCHI_MIRROR:-}" ]]; then
+    say "BBCHI_MIRROR is set; using $BBCHI_MIRROR as given."
+    chosen="${BBCHI_MIRROR#https://}"
+    chosen="${chosen#http://}"
+    chosen="${chosen%/}"
+  else
+    hub="$(curl -s -o /dev/null -w '%{http_code}' --max-time 12 \
+      'https://auth.docker.io/token?scope=repository%3Adocker%2Fdockerfile%3Apull&service=registry.docker.io' \
+      2>/dev/null || true)"
+    if [[ "$hub" != "200" ]]; then
+      say "Docker Hub refused the anonymous token (status ${hub:-none}). Checking mirrors."
+      for host in "${MIRRORS[@]}"; do
+        if missing="$(mirror_serves_all "$host")"; then
+          chosen="$host"
+          say "  $host serves all three base images."
+          break
+        fi
+        say "  $host is missing: $missing"
+      done
+    fi
+  fi
+
+  if [[ -n "$chosen" ]]; then
+    say "Base images will come from $chosen"
+    export BBCHI_MIRROR_NODE="${chosen}/library/node:26.13.0-bookworm"
+    export BBCHI_MIRROR_PYTHON="${chosen}/library/python:3.12.16-bookworm"
+    export BBCHI_MIRROR_NEO4J="${chosen}/library/neo4j:5.26.32-community"
+    compose_args+=(-f "$COMPOSE_MIRROR")
+  else
+    say "No mirror answered; building against Docker Hub as before."
+  fi
+}
+
+wait_ready() {
+  local deadline=$((SECONDS + 180)) body
+  while (( SECONDS < deadline )); do
+    body="$(curl -fsS "http://127.0.0.1:${APP_PORT}/health/ready" 2>/dev/null || true)"
+    if [[ "$body" == *'"status": "ready"'* || "$body" == *'"status":"ready"'* ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# The same first question the Windows wizard asks. A full run refetches images
+# and recompiles LightFM; someone who ran this yesterday and only wants the
+# container up should not pay for that. `dev_up.sh 2` skips the prompt.
+stage="${1:-}"
+if [[ -z "$stage" ]]; then
+  say ""
+  say "What do you want to do?"
+  say "  1) Full setup      build, wait for ready, create the admin"
+  say "  2) Start only      use the image already built, wait for ready"
+  say "  3) Rebuild         re-run the build, then start and wait"
+  say "  4) Data menu       the app is already running"
+  say "  5) Status and logs show what is running and why it is not ready"
+  say "  6) Quit"
+  printf 'Choice [1]: '
+  read -r stage || stage="1"
+  stage="${stage:-1}"
 fi
+
+case "$stage" in
+  1|3)
+    prepare_build
+    resolve_images
+    say "Building and starting the container (the first build downloads images)."
+    docker compose "${compose_args[@]}" up -d --build || die "docker compose failed."
+    say "Waiting for /health/ready (up to 180 s)."
+    wait_ready || { warn "Not ready in 180 s. Last container logs:"; docker compose "${compose_args[@]}" logs --tail 40 app || true; exit 1; }
+    ;;
+  2)
+    prepare_build
+    say "Starting the existing image without rebuilding."
+    docker compose "${compose_args[@]}" up -d || die "docker compose failed."
+    say "Waiting for /health/ready (up to 180 s)."
+    wait_ready || { warn "Not ready in 180 s. Last container logs:"; docker compose "${compose_args[@]}" logs --tail 40 app || true; exit 1; }
+    ;;
+  4)
+    if ! docker compose "${compose_args[@]}" exec -T app true >/dev/null 2>&1; then
+      warn "The container is not running; the data steps cannot reach it."
+      say "Run option 1 or 2 first."
+      exit 1
+    fi
+    ;;
+  5)
+    docker compose "${compose_args[@]}" ps || true
+    docker compose "${compose_args[@]}" logs --tail 40 app || true
+    exit 0
+    ;;
+  6) say "Nothing was done."; exit 0 ;;
+  *) warn "Not a menu option; nothing was run."; exit 1 ;;
+esac
+
 say "Ready: http://127.0.0.1:${APP_PORT}/"
 
 say ""
@@ -83,7 +193,7 @@ case "$answer" in
     read -rs admin_password || die "No password was read."
     printf '\n'
     printf '%s\n%s\n' "$admin_email" "$admin_password" \
-      | docker compose -f "$COMPOSE_FILE" exec -T app \
+      | docker compose "${compose_args[@]}" exec -T app \
           python apps/api/manage.py bootstrap_admin
     unset admin_password
     ;;
@@ -108,7 +218,7 @@ APP_SERVICE="app"
 IN_CONTAINER_DATA="/var/lib/bbchi"
 
 in_container() {
-  docker compose -f "$COMPOSE_FILE" exec -T "$APP_SERVICE" "$@"
+  docker compose "${compose_args[@]}" exec -T "$APP_SERVICE" "$@"
 }
 
 # Push a host file into the container and echo the path it landed on.
@@ -120,7 +230,7 @@ push_in() {
   local host_path="$1" name="$2"
   [[ -f "$host_path" ]] || die "Not found: $host_path"
   in_container mkdir -p "$IN_CONTAINER_DATA/incoming" >/dev/null
-  docker compose -f "$COMPOSE_FILE" cp \
+  docker compose "${compose_args[@]}" cp \
     "$host_path" "$APP_SERVICE:$IN_CONTAINER_DATA/incoming/$name" >/dev/null
   printf '%s\n' "$IN_CONTAINER_DATA/incoming/$name"
 }
@@ -130,7 +240,7 @@ pull_out() {
   local container_path="$1" host_path="$2"
   rm -rf "$host_path"
   mkdir -p "$(dirname "$host_path")"
-  docker compose -f "$COMPOSE_FILE" cp \
+  docker compose "${compose_args[@]}" cp \
     "$APP_SERVICE:$container_path" "$host_path" >/dev/null 2>&1 \
     || warn "Could not copy back $container_path (it may not have been written)."
 }

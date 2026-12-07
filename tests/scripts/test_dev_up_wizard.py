@@ -199,3 +199,59 @@ def test_an_existing_default_is_offered(tmp_path: Path) -> None:
     real.write_text("x", encoding="utf-8")
     out = bash(f'value="$(default_if_exists {real})"; printf "V=[%s]\\n" "$value"')
     assert f"V=[{real}]" in out
+
+
+def test_the_shell_wizard_has_the_same_mirror_chain() -> None:
+    """The two wizards drifted: only the Windows one had a fallback.
+
+    A shell run failed on `FROM` where a Windows run on the same machine
+    succeeded, because the Windows wizard had grown a mirror chain and this
+    one never did.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    for host in (
+        "docker.iranserver.com",
+        "docker.arvancloud.ir",
+        "mirror.gcr.io",
+    ):
+        assert host in text, f"the shell wizard never tries {host}"
+    assert "library/node:26.13.0-bookworm" in text
+
+
+def test_a_shell_mirror_must_serve_all_three_images() -> None:
+    """Same rule as the Windows wizard, for the same reason."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("mirror_serves_all()") : text.index("compose_args=(")]
+    assert "for image in" in body
+    assert '"200"' in body and '"401"' in body, (
+        "a token challenge is a healthy registry, not a failure"
+    )
+    assert 'return 1' in body
+
+
+def test_the_shell_wizard_defines_run_menu_before_calling_it() -> None:
+    """bash defines functions as it executes, so order is load-bearing.
+
+    The stage menu was inserted above `run_menu`'s definition and called it;
+    bash reports "command not found" and the data menu never appears.
+    """
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    def_line = next(i for i, l in enumerate(lines, 1) if l.startswith("run_menu() {"))
+    calls = [i for i, l in enumerate(lines, 1) if l.strip() == "run_menu"]
+    assert calls, "run_menu is never called"
+    for call_line in calls:
+        assert def_line < call_line, (
+            f"run_menu is called on line {call_line} but defined on {def_line}"
+        )
+
+
+def test_status_and_quit_do_not_write_an_env_file() -> None:
+    """Choosing "status" must not leave a new `.env` behind."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    menu = text[text.index('stage="${1:-}"') : text.index("case \"$stage\" in")]
+    after_case = text[text.index("case \"$stage\" in") :]
+    status = after_case[after_case.index("  5)") : after_case.index("  6)")]
+    quit_ = after_case[after_case.index("  6)") : after_case.index("  *)")]
+    for block, name in ((status, "status"), (quit_, "quit")):
+        assert "prepare_build" not in block, f"{name} must not create a .env"
+        assert "resolve_images" not in block, f"{name} must not probe registries"

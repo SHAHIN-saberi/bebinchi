@@ -39,6 +39,28 @@ The script does five things, in order:
    `.env`, or a log;
 6. offers the data menu below.
 
+### Choosing what the wizard does
+
+Both wizards open with the same question, and `1` reproduces the old behaviour
+of running everything:
+
+| | |
+|---|---|
+| 1 | Full setup — build, wait for readiness, create the administrator |
+| 2 | Start only — reuse the image already built, no compile, no `--build` |
+| 3 | Rebuild — re-run the build, then start and wait |
+| 4 | Data menu — requires a running container |
+| 5 | Status and logs — `ps` plus the last 40 log lines; writes no `.env` |
+| 6 | Quit |
+
+`scripts/dev_up.sh 2` and `scripts\dev_up.bat 2` skip the prompt. The shell
+wizard reads `$1`; the batch one accepts any argument and lets `:main_choose`
+handle it.
+
+A rebuild is cheap after the first one: `RUN` steps use cache mounts for apt,
+pip and npm, so changing `requirements.txt` refetches only what changed
+instead of every wheel.
+
 ### Windows specifics
 
 | Thing | Why it matters |
@@ -221,6 +243,7 @@ default user.
 | `neo4j` never prints `Started` | JVM memory or volume permissions | `docker compose ... logs app`; check free RAM (512 MiB heap + 512 MiB page cache are reserved) |
 | `supervisor: neo4j exited` | Neo4j refused to start | the line above it has the reason; a corrupt store needs section 6 |
 | `migrate failed` | SQLite volume mounted read-only or full | `docker compose ... down`, check disk, start again |
+| `is owned by uid 10001; expected 7474` | Docker seeded the volume from the image directory, which was owned by the runtime user | fixed: the three Neo4j directories are handed back to `root` in the image, and the supervisor repairs the app's own uid. On an older image, `docker compose ... down -v` recreates the volume |
 | `not_ready reason=db` but Neo4j is up | data volume permission | the runtime user is uid 10001; a volume created by another user must be recreated |
 | `address already in use` | `APP_PORT` taken | `APP_PORT=8010 ./scripts/dev_up.sh` |
 | `collectstatic failed` | the data volume is read-only or full | `docker compose ... down`, check disk, start again |
