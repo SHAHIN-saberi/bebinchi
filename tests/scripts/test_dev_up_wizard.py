@@ -46,6 +46,11 @@ def bash(body: str, stdin: str = "", env: dict[str, str] | None = None) -> str:
         die()  { printf 'DIE %s\\n' "$*" >&2; exit 1; }
 
         in_container() { printf 'EXEC %s\\n' "$*"; }
+        # The download step runs the host's python, not the container's.
+        python3() {
+          printf 'PYTHON %s\\n' "$*"
+          return "${STUB_DOWNLOAD_RC:-0}"
+        }
         docker() {
           printf 'DOCKER %s\\n' "$*"
           # `compose cp` and `exec ... mkdir` are the only uses that matter.
@@ -61,6 +66,8 @@ def bash(body: str, stdin: str = "", env: dict[str, str] | None = None) -> str:
         source <(sed -n '/^push_in()/,/^}}/p' {SCRIPT})
         source <(sed -n '/^pull_out()/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_wikidata/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^step_download/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^find_ratings/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_import/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_load/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_train/,/^}}/p' {SCRIPT})
@@ -99,6 +106,7 @@ def test_the_menu_offers_every_pipeline_step(wizard: str) -> None:
     """A step that exists but is not offered may as well not exist."""
     menu = wizard[wizard.index("# The menu"):]
     for label in (
+        "Download the MovieLens ratings",
         "Collect the Wikidata seed",
         "Import the seed into catalogue.json",
         "Load catalogue.json into the graph",
@@ -107,11 +115,64 @@ def test_the_menu_offers_every_pipeline_step(wizard: str) -> None:
         assert label in menu, label
 
 
-def test_menu_six_runs_nothing() -> None:
-    out = bash("run_menu", stdin="6\n")
+def test_menu_seven_runs_nothing() -> None:
+    out = bash("run_menu", stdin="7\n")
     assert "Nothing else to do." in out
     assert "EXEC" not in out
     assert "DOCKER" not in out
+    assert "PYTHON" not in out
+
+
+def test_the_download_is_a_menu_choice() -> None:
+    """The operator should not have to leave the wizard to get the data."""
+    out = bash("run_menu", stdin="1\n1\n")
+    assert "fetch_data.py" in out
+    assert "--set ml-latest-small" in out
+
+
+def test_the_download_offers_the_big_dataset_too() -> None:
+    out = bash("run_menu", stdin="1\n2\n")
+    assert "--set ml-25m" in out
+
+
+def test_cancelling_the_download_runs_nothing() -> None:
+    out = bash("run_menu", stdin="1\n3\n")
+    assert "Nothing downloaded." in out
+    assert "PYTHON" not in out
+
+
+def test_a_failed_download_is_reported_and_does_not_abort_the_menu() -> None:
+    out = bash("run_menu", stdin="1\n1\n", env={"STUB_DOWNLOAD_RC": "1"})
+    assert "did not finish" in out
+
+
+def test_train_finds_the_small_dataset_when_it_is_the_one_present(tmp_path) -> None:
+    """`fetch_data.py` defaults to ml-latest-small; the trainer must follow it."""
+    root = tmp_path / "repo"
+    (root / "data/raw/ml-latest-small").mkdir(parents=True)
+    (root / "data/raw/ml-latest-small/ratings.csv").write_text("userId\n")
+    out = bash(f'ROOT={root}; find_ratings', stdin="")
+    assert "ml-latest-small/ratings.csv" in out
+
+
+def test_a_preset_skips_the_prompt() -> None:
+    """`dev_up.sh 4 download` is the non-interactive form of the menu."""
+    out = bash('run_menu download', stdin="")
+    assert "fetch_data.py" in out
+    assert "What would you like to do?" not in out
+
+
+def test_a_download_only_run_skips_docker_entirely() -> None:
+    """The data is needed on machines where the container is not up yet."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    guard = text[text.index("needs_docker() {"):text.index("prepare_build() {")]
+    assert '[[ "${2:-}" == "download" ]] && return 1' in guard
+    body = text[text.index('if needs_docker "${1:-}" "${2:-}"; then'):]
+    assert body.index("docker compose version") < body.index("fi")
+
+def test_a_preset_still_downloads_the_chosen_size() -> None:
+    out = bash('run_menu 1', stdin="2\n")
+    assert "--set ml-25m" in out
 
 
 def test_an_unknown_choice_runs_nothing_and_says_so() -> None:
@@ -199,3 +260,59 @@ def test_an_existing_default_is_offered(tmp_path: Path) -> None:
     real.write_text("x", encoding="utf-8")
     out = bash(f'value="$(default_if_exists {real})"; printf "V=[%s]\\n" "$value"')
     assert f"V=[{real}]" in out
+
+
+def test_the_shell_wizard_has_the_same_mirror_chain() -> None:
+    """The two wizards drifted: only the Windows one had a fallback.
+
+    A shell run failed on `FROM` where a Windows run on the same machine
+    succeeded, because the Windows wizard had grown a mirror chain and this
+    one never did.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    for host in (
+        "docker.iranserver.com",
+        "docker.arvancloud.ir",
+        "mirror.gcr.io",
+    ):
+        assert host in text, f"the shell wizard never tries {host}"
+    assert "library/node:26.13.0-bookworm" in text
+
+
+def test_a_shell_mirror_must_serve_all_three_images() -> None:
+    """Same rule as the Windows wizard, for the same reason."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    body = text[text.index("mirror_serves_all()") : text.index("compose_args=(")]
+    assert "for image in" in body
+    assert '"200"' in body and '"401"' in body, (
+        "a token challenge is a healthy registry, not a failure"
+    )
+    assert 'return 1' in body
+
+
+def test_the_shell_wizard_defines_run_menu_before_calling_it() -> None:
+    """bash defines functions as it executes, so order is load-bearing.
+
+    The stage menu was inserted above `run_menu`'s definition and called it;
+    bash reports "command not found" and the data menu never appears.
+    """
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    def_line = next(i for i, l in enumerate(lines, 1) if l.startswith("run_menu() {"))
+    calls = [i for i, l in enumerate(lines, 1) if l.strip().startswith("run_menu") and not l.startswith("run_menu() {")]
+    assert calls, "run_menu is never called"
+    for call_line in calls:
+        assert def_line < call_line, (
+            f"run_menu is called on line {call_line} but defined on {def_line}"
+        )
+
+
+def test_status_and_quit_do_not_write_an_env_file() -> None:
+    """Choosing "status" must not leave a new `.env` behind."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    menu = text[text.index('stage="${1:-}"') : text.index("case \"$stage\" in")]
+    after_case = text[text.index("case \"$stage\" in") :]
+    status = after_case[after_case.index("  5)") : after_case.index("  6)")]
+    quit_ = after_case[after_case.index("  6)") : after_case.index("  *)")]
+    for block, name in ((status, "status"), (quit_, "quit")):
+        assert "prepare_build" not in block, f"{name} must not create a .env"
+        assert "resolve_images" not in block, f"{name} must not probe registries"

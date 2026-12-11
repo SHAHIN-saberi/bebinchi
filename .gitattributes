@@ -13,6 +13,11 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
+# A PowerShell script with LF endings is fine for the parser, but a BOM-less
+# LF file opened by older editors on Windows can acquire a stray CR that
+# breaks a here-string. CRLF matches what every Windows tool expects to write.
+*.ps1 text eol=crlf
+
 *.sh text eol=lf
 Dockerfile text eol=lf
 *.py text eol=lf

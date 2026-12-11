@@ -76,10 +76,19 @@ def set_owner(path: Path, uid: int) -> None:
     Docker creates a named volume root-owned; the first run has to fix that.
     A directory owned by *another* non-root user is a configuration error the
     operator must see, not something to chown over silently.
+
+    One owner is not a surprise: `APP_UID` itself. When Docker mounts an empty
+    named volume over a directory that exists in the image, it copies that
+    directory's *contents and ownership* into the volume. The runtime image
+    creates `/var/lib/bbchi/neo4j/data` while `chown -R bbchi:bbchi` is in
+    scope, so the volume arrives owned by 10001 and a first run died on
+    "owned by uid 10001; expected 7474" before the supervisor ever started
+    neo4j. That ownership is ours, not the operator's mistake, so it is
+    repaired like root's.
     """
     path.mkdir(parents=True, exist_ok=True)
     stat = path.stat()
-    if stat.st_uid in (0, uid):
+    if stat.st_uid in (0, APP_UID, uid):
         try:
             os.chown(path, uid, uid)  # the image gives every uid a same-gid group
         except PermissionError as exc:          # pragma: no cover - non-root run
