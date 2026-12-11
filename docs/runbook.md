@@ -22,9 +22,9 @@ On Windows, from `cmd` or PowerShell in the repository root:
 scripts\dev_up.bat
 ```
 
-Use `scripts\dev_up.bat` rather than the `.sh` under Git Bash: the batch file
-handles Windows paths and the credential staging natively, and it is the one
-that is tested for Windows line endings. WSL users should follow the POSIX path.
+Use `scripts\dev_up.bat` rather than the `.sh` under Git Bash. The launcher
+runs `scripts/docker-wizard.ps1`, which handles Windows paths and the
+credential staging natively. WSL users should follow the POSIX path.
 
 The script does five things, in order:
 
@@ -54,14 +54,33 @@ of running everything:
 | 6 | Quit |
 
 `scripts/dev_up.sh 2` and `scripts\dev_up.bat 2` skip the prompt. The shell
-wizard reads `$1`; the batch one accepts any argument and lets `:main_choose`
-handle it.
+wizard reads `$1`; `dev_up.bat` forwards its arguments to
+`scripts/docker-wizard.ps1`, which reads them as `-Stage` and `-Data`.
+
+`dev_up.bat` is a launcher; the logic is in `docker-wizard.ps1`. The launcher
+exists because a double-clicked console closes the instant the script ends,
+and a syntax error inside the `.ps1` means nothing in it runs — including any
+pause it contains. Only the `.bat` can catch that, so it checks the exit code
+and pauses on failure.
 
 A rebuild is cheap after the first one: `RUN` steps use cache mounts for apt,
 pip and npm, so changing `requirements.txt` refetches only what changed
 instead of every wheel.
 
 ### Windows specifics
+
+**PowerShell, not batch.** The wizard was 992 lines of batch and 59 labels,
+and each feature cost a fight with `cmd`'s parser rather than the problem
+being solved. `docker-wizard.ps1` is the same wizard in a language with real
+functions, typed variables and `Read-Host -AsSecureString`.
+
+Nothing about C-395–C-402 or C-499 moved with it: the administrator's email
+and password still reach `bootstrap_admin` on stdin, still never appear in a
+command line, `.env`, or the transcript, and the staging file is overwritten
+with zeroes before it is deleted.
+
+If PowerShell is missing — a stripped-down or Server Core install — the
+launcher says so and stops. Every supported Windows desktop has it.
 
 | Thing | Why it matters |
 |---|---|
