@@ -283,10 +283,129 @@ def test_braces_balance(ps1: str) -> None:
 
 def test_compose_output_never_leaks_into_an_exit_code(ps1: str) -> None:
     text = PS1.read_text(encoding="utf-8")
-    body = text[text.index("function Invoke-Compose"):text.index("function Assert-Docker")]
-    assert "$null = $output | Out-Host" in body
+    body = text[text.index("function Invoke-Native"):text.index("function Invoke-Compose")]
+    assert "$null = $captured | Out-Host" in body
     assert "$null = Add-Content" in body
     assert "return $code" in body
+
+
+def test_a_native_command_never_redirects_stderr_under_stop(ps1: str) -> None:
+    """The bug that stopped the wizard on a real Windows machine.
+
+    Windows PowerShell 5.1 is what `powershell.exe` is, and with
+    `$ErrorActionPreference = 'Stop'` a native command's `2>&1` turns the
+    first stderr line into a terminating error. The script died on
+    `& docker info` and printed Docker's npipe text instead of the sentence
+    written for a stopped Docker Desktop.
+    """
+    text = PS1.read_text(encoding="utf-8")
+    assert "$ErrorActionPreference = 'Stop'" in text, "the trap this guards is gone; recheck"
+    offenders = [
+        (number, line.strip())
+        for number, line in enumerate(text.splitlines(), 1)
+        if not line.strip().startswith("#") and "2>&1" in line
+    ]
+    assert len(offenders) == 1, f"native stderr is redirected outside Invoke-Native: {offenders}"
+    assert "& $FilePath @Arguments 2>&1" in offenders[0][1]
+    # The preference must be relaxed before it, and restored after it.
+    body = text[text.index("function Invoke-Native"):text.index("function Invoke-Compose")]
+    assert body.index("$ErrorActionPreference = 'Continue'") < body.index("& $FilePath @Arguments 2>&1")
+    assert "finally" in body
+    assert "$ErrorActionPreference = $previousPreference" in body
+
+
+def test_docker_probes_go_through_the_native_runner(ps1: str) -> None:
+    """`Assert-Docker` is the first thing that runs, so it is the first to die."""
+    body = ps1[ps1.index("function Assert-Docker"):ps1.index("function Test-Manifest")]
+    # Comments in this function quote the old line on purpose, so the check
+    # runs over code lines only; a substring test over the whole block fails
+    # on its own explanation.
+    code = "\n".join(l for l in body.splitlines() if not l.strip().startswith("#"))
+    assert "& docker info" not in code
+    assert "& docker compose version" not in code
+    assert "Invoke-Native -FilePath 'docker' -Arguments @('info')" in code
+    assert "Invoke-Native -FilePath 'docker' -Arguments @('compose', 'version')" in code
+
+
+def test_a_stopped_engine_is_offered_a_start(ps1: str) -> None:
+    """The failure that was reported: the engine is installed but not listening."""
+    body = ps1[ps1.index("function Start-DockerDesktop"):ps1.index("function Assert-Docker")]
+    assert "Docker Desktop.exe" in body
+    assert "Start-Process" in body
+    assert "Read-Host" in body, "starting a desktop app must not happen unasked"
+    # A machine without Docker Desktop simply skips the offer.
+    assert "if (-not (Test-Path -LiteralPath $exe))" in body
+    assert "AddSeconds(90)" in body
+    assert body.index("Start-Process") < body.index("while (")
+
+
+def test_the_declined_offer_still_reaches_the_instruction(ps1: str) -> None:
+    """Saying no must not hang the script or skip the explanation."""
+    body = ps1[ps1.index("function Start-DockerDesktop"):ps1.index("function Assert-Docker")]
+    assert "return" in body
+    assert "notmatch" in body, "the default has to be yes, so a bare Enter starts it"
+    assert "reached" not in body.lower()
+
+
+def test_a_stopped_docker_gets_instructions_not_a_stack_trace(ps1: str) -> None:
+    body = ps1[ps1.index("function Assert-Docker"):ps1.index("function Test-Manifest")]
+    assert "Start Docker Desktop" in body
+    assert "Write-Die 'Docker is installed but not running.'" in body
+
+
+def test_the_wizard_stays_inside_windows_powershell_51(ps1: str) -> None:
+    """`powershell.exe` is 5.1 on every Windows that ships it, and the launcher
+    uses `powershell`, not `pwsh`. Syntax that only 7 understands would fail
+    at parse time, before any of this file's careful error handling runs.
+
+    The check is deliberately blunt: the constructs below are the ones a
+    7-oriented rewrite reaches for first.
+    """
+    import re
+
+    code = "\n".join(
+        line for line in ps1.splitlines() if not line.strip().startswith("#")
+    )
+    for pattern, name in (
+        (r"\?\?", "null-coalescing ??"),
+        (r"\?\.[A-Za-z_]", "null-conditional ?."),
+        (r"\$\w+\s*=\s*[^\n]+\?\s[^\n]+:", "ternary ? :"),
+        (r"ForEach-Object\s+-Parallel", "ForEach-Object -Parallel"),
+    ):
+        assert not re.search(pattern, code), f"PowerShell 7 only: {name}"
+    # Windows-only switch/cmdlets are fine here but must not be relied on.
+    assert "#Requires -Version 5.1" in ps1
+    assert "IsWindows" not in code
+
+
+def test_docker_arguments_are_data_not_parameter_names(ps1: str) -> None:
+    """`Invoke-Compose exec -T app ...` must send a literal `-T` to docker.
+
+    The wizard was never able to get past its Docker check, so none of its
+    compose calls has ever actually run. `-T` and `--tail` are the two tokens
+    a naive parameter binding would try to treat as switches of the wrapper.
+    """
+    body = ps1[ps1.index("function Invoke-Compose"):ps1.index("function Assert-Docker")]
+    assert "[Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments = @()" in body
+    # Forwarded as one named array, so Invoke-Native never re-parses it.
+    assert "Invoke-Native -FilePath 'docker' -Arguments $all" in body
+    assert "$all = @('compose') + @ComposeArgs + @($Arguments)" in body
+
+
+def test_the_native_runner_takes_its_arguments_positionally(ps1: str) -> None:
+    body = ps1[ps1.index("function Invoke-Native"):ps1.index("function Invoke-Compose")]
+    assert "[Parameter(Mandatory, Position = 0)][string]$FilePath" in body
+    assert "[Parameter(Position = 1)][string[]]$Arguments = @()" in body
+    code = "\n".join(l for l in body.splitlines() if not l.strip().startswith("#"))
+    assert "ValueFromRemainingArguments" not in code, \
+        "the inner runner must not guess which tokens are switches"
+
+
+def test_the_native_runner_flattens_stderr_to_strings(ps1: str) -> None:
+    """An ErrorRecord that escaped the child scope would still be an error."""
+    body = ps1[ps1.index("function Invoke-Native"):ps1.index("function Invoke-Compose")]
+    assert "$raw | ForEach-Object { [string]$_ }" in body
+    assert "$captured = @(" in body, "Out-String on a single string loses the log entry"
 
 
 def test_every_silenced_compose_call_uses_null_assignment(ps1: str) -> None:

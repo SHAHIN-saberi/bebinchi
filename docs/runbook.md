@@ -82,9 +82,31 @@ with zeroes before it is deleted.
 If PowerShell is missing — a stripped-down or Server Core install — the
 launcher says so and stops. Every supported Windows desktop has it.
 
+There is no `pwsh` in the environment where this repository is developed, so
+the `.ps1` is covered by static tests only. The `2>&1` trap above is exactly
+the class of bug those tests missed and a single real run caught; treat a
+Windows failure report as more authoritative than a green test run here.
+
+**`2>&1` under `$ErrorActionPreference = 'Stop'` is a trap.** This is worth a
+paragraph because it cost a real first run. On **Windows PowerShell 5.1** — and
+5.1 is what `powershell.exe` is on every Windows that ships it — redirecting a
+native command's stderr inside a script raises an `ErrorRecord` with
+`NativeCommandError`, and `Stop` turns the first one into a terminating error.
+`& docker info 2>&1` therefore killed the wizard on the line meant to *check*
+Docker, printing Docker's raw `npipe:////./pipe/dockerDesktopLinuxEngine` text
+instead of the sentence written for a stopped engine. The `-ne 0` test below
+it never ran.
+
+Every native command now goes through `Invoke-Native`, which relaxes the
+preference around the call, restores it in a `finally`, reads `$LASTEXITCODE`
+in its own scope, and flattens stderr to plain strings before returning. A
+test enforces that it is the *only* place in the file that redirects `2>&1`.
+PowerShell 7 does not need this, but the launcher calls `powershell`, not
+`pwsh`, so 5.1 is what actually runs.
+
 | Thing | Why it matters |
 |---|---|
-| Docker Desktop must be **running** | Checked before anything else. A stopped Desktop makes every later `docker compose` call hang for about a minute and then fail with a socket error that never mentions Docker Desktop. |
+| Docker Desktop must be **running** | Checked before anything else. A stopped Desktop makes every later `docker compose` call hang for about a minute and then fail with a socket error that never mentions Docker Desktop. If the engine is installed but not listening, the wizard offers to start it and polls for up to 90 s, because that is the failure most first runs hit. |
 | `curl.exe` | Ships with Windows 10 1803+; used for the readiness poll. If it is missing, the poll fails and you get the log dump instead of a false success. |
 | No Python or bash on the host | Every pipeline step runs inside the container. Nothing is installed on Windows. |
 | `.gitattributes` | Pins `.bat` to CRLF and `.sh` to LF, so `core.autocrlf=true` (the Windows default) cannot break either one. |

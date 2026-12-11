@@ -118,21 +118,67 @@ function Initialize-Log {
 # returns the exit code, so no call site has to remember to do all three.
 # ---------------------------------------------------------------------------
 
-function Invoke-Compose {
+function Invoke-Native {
+    # Runs a native executable, writes its output to the console and the
+    # transcript, and returns its exit code.
+    #
+    # Why this function exists. `& docker info 2>&1` in a script whose
+    # `$ErrorActionPreference` is `Stop` is a trap on Windows PowerShell 5.1,
+    # and 5.1 is what `powershell.exe` is on every Windows that ships it.
+    # A native command's stderr, redirected like that, arrives as an
+    # ErrorRecord with `FullyQualifiedErrorId = NativeCommandError`; under
+    # `Stop` the first one terminates the script. That is not a theory: it
+    # stopped this wizard on a real machine, dying on `docker info` and
+    # printing Docker's raw npipe text, so the sentence written for a stopped
+    # Docker Desktop was never reached. A bare `&` with no redirect would not
+    # log stderr; keeping `2>&1` without relaxing the preference would die
+    # again.
+    #
+    # So the preference is relaxed for exactly the span of the native call and
+    # put back afterwards, and every line is flattened to a plain string
+    # before it can reach the caller. `$LASTEXITCODE` is read on the line
+    # after the command, in this function's own scope, so no assumption is
+    # made about how it crosses a child scope.
     param(
-        [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments
+        [Parameter(Mandatory, Position = 0)][string]$FilePath,
+        # Positional and typed, not `ValueFromRemainingArguments`: a docker
+        # argument that happens to start with a dash (`-T`, `--tail`) must be
+        # data, and the remaining-arguments mechanism does not guarantee that.
+        [Parameter(Position = 1)][string[]]$Arguments = @()
     )
-    $output = & docker compose @ComposeArgs @Arguments 2>&1
-    $code = [int]$LASTEXITCODE
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $FilePath @Arguments 2>&1
+        $code = [int]$LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    $captured = @($raw | ForEach-Object { [string]$_ })
     # `$null =` on every command that would otherwise emit to the pipeline.
     # A PowerShell function returns *everything* that reaches the pipeline,
     # not just the expression after `return`, so an unassigned Add-Content
     # would prepend a stray value to the exit code every caller compares to 0.
-    $null = $output | Out-Host
-    if ($output) {
-        $null = Add-Content -LiteralPath $LOG_FILE -Value ($output | Out-String) -Encoding UTF8
+    $null = $captured | Out-Host
+    if ($captured.Count -gt 0) {
+        $null = Add-Content -LiteralPath $LOG_FILE -Value (($captured | Out-String).TrimEnd()) -Encoding UTF8
     }
     return $code
+}
+
+function Invoke-Compose {
+    # `ValueFromRemainingArguments` is right *here*: every argument is a
+    # position in a docker command line, and a caller writing
+    # `Invoke-Compose exec -T app ...` means the literal token `-T`. It is the
+    # documented PowerShell behaviour, and the alternative is quoting every
+    # call site. It is forwarded as one array so `-Arguments` binds by name
+    # and is never re-parsed.
+    param(
+        [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments = @()
+    )
+    $all = @('compose') + @ComposeArgs + @($Arguments)
+    return (Invoke-Native -FilePath 'docker' -Arguments $all)
 }
 
 
@@ -145,21 +191,63 @@ function Invoke-Compose {
 # Docker.
 # ---------------------------------------------------------------------------
 
+function Start-DockerDesktop {
+    # Docker Desktop is installed but its engine is not listening, which is
+    # what `npipe:////./pipe/dockerDesktopLinuxEngine` missing means. Offering
+    # to start it turns the most common first-run failure from "read a stack
+    # trace and give up" into one keypress, and it is the failure the operator
+    # in front of us actually hit.
+    $exe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+    if (-not (Test-Path -LiteralPath $exe)) {
+        return
+    }
+    Write-Say ''
+    Write-Say 'Docker Desktop is installed but its engine is not running.'
+    $answer = Read-Host 'Start it now and wait for it to come up? [Y/n]'
+    if ($answer -and $answer -notmatch '^[Yy]') {
+        return
+    }
+    Write-Say 'Starting Docker Desktop.'
+    try {
+        Start-Process -FilePath $exe -ErrorAction Stop | Out-Null
+    }
+    catch {
+        Write-Warn "Could not start it automatically: $($_.Exception.Message)"
+        Write-Say 'Start it from the Start menu, then run this file again.'
+        return
+    }
+    # The engine takes a while on a cold start; 90 s covers it on the machine
+    # this was written against, and every 3 s the probe costs one process.
+    $deadline = (Get-Date).AddSeconds(90)
+    Write-Say 'Waiting for the engine (up to 90 s). This is expected to be slow once.'
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 3
+        if ((Invoke-Native -FilePath 'docker' -Arguments @('info')) -eq 0) {
+            Write-Say 'Docker is up.'
+            return
+        }
+    }
+    Write-Warn 'The engine did not answer within 90 s. It may still be starting.'
+    Write-Say 'Wait for the whale to stop animating, then run this file again.'
+}
+
 function Assert-Docker {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         Write-Say 'Install Docker Desktop, reopen this window, and run this file again.'
         Write-Die 'docker is not installed or not on PATH.'
     }
-    # `$ErrorActionPreference = 'Stop'` turns a native command's stderr into a
-    # terminating error in PowerShell 7 when redirected this way, so the
-    # status is read from $LASTEXITCODE inside a guard that keeps the message.
-    $null = & docker info 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    # Both probes go through Invoke-Native, which is the only place allowed to
+    # touch a native command's stderr. A bare `& docker info 2>&1` here is what
+    # killed the wizard on PowerShell 5.1 before it could print the sentence
+    # below it. See that function's comment.
+    if ((Invoke-Native -FilePath 'docker' -Arguments @('info')) -ne 0) {
+        Start-DockerDesktop
         Write-Say 'Start Docker Desktop, wait for the whale to stop animating, and run this file again.'
+        Write-Say 'If it is already running, check that "Use the WSL 2 based engine" is on'
+        Write-Say 'in Settings > General, and that the WSL kernel is installed.'
         Write-Die 'Docker is installed but not running.'
     }
-    $null = & docker compose version 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    if ((Invoke-Native -FilePath 'docker' -Arguments @('compose', 'version')) -ne 0) {
         Write-Say 'Update Docker Desktop to a current version.'
         Write-Die 'The docker compose plugin is not available.'
     }
