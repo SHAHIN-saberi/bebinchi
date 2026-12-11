@@ -45,8 +45,27 @@ $ErrorActionPreference = 'Stop'
 # Paths and constants
 # ---------------------------------------------------------------------------
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+# `$PSCommandPath`, not `$MyInvocation.MyCommand.Path`: when this file is
+# dot-sourced (`. .\scripts\docker-wizard.ps1`, which is how it is easy to try
+# from a VS Code terminal), `$MyInvocation.MyCommand.Path` is empty on Windows
+# PowerShell 5.1, so `$Root` became the current directory and `.env` was read
+# from and written to the wrong place. `$PSCommandPath` is the running script
+# either way. `$PSScriptRoot` would do, but it is empty in some dot-source
+# cases on 5.1 as well; this form is the dependable one.
+$ScriptPath = $PSCommandPath
+if (-not $ScriptPath) {
+    # Parsed through a string (Invoke-Expression on a here-string, a test
+    # harness) leaves no path at all. Falling back to the current directory is
+    # wrong, and guessing is worse, so say so instead of writing into it.
+    Write-Host 'This wizard must be run as a file, not pasted or dot-sourced without a path.' -ForegroundColor Red
+    throw 'Cannot determine the repository root.'
+}
+$ScriptDir = Split-Path -Parent $ScriptPath
 $Root = Split-Path -Parent $ScriptDir
+
+# Captured once, at file scope, where `$MyInvocation` really describes how
+# this file was started. `Complete-Wizard` and `Write-Die` read it later.
+$script:WizardDotSourced = ($MyInvocation.InvocationName -eq '.')
 
 $ENV_FILE = Join-Path $Root '.env'
 $TEMPLATE = Join-Path $Root '.env.example'
@@ -95,10 +114,28 @@ function Write-Warn([string]$Message) {
     $null = Add-Content -LiteralPath $LOG_FILE -Value "[warning] $Message" -Encoding UTF8
 }
 
+function Complete-Wizard([int]$Code) {
+    # `exit` from a dot-sourced script closes the operator's own PowerShell
+    # window, taking the scrollback they were about to read with it. The .bat
+    # launcher, on the other hand, needs a real exit code. The two cases are
+    # distinguished rather than guessed: dot-sourced, throw so the file stops
+    # and the session survives; run as a file, `exit` with the code.
+    if ($script:WizardDotSourced) {
+        # A plain exception: `return` would only leave the innermost function,
+        # and `Write-Die` is called from inside about twenty of them, so the
+        # script would carry on after a fatal error. An exception unwinds the
+        # whole stack and leaves the caller's session alive.
+        throw "The wizard stopped with exit code $Code."
+    }
+    exit $Code
+}
+
 function Write-Die([string]$Message) {
     Write-Host $Message -ForegroundColor Red
     $null = Add-Content -LiteralPath $LOG_FILE -Value "[error] $Message" -Encoding UTF8
-    exit 1
+    # Same reasoning as Complete-Wizard: a failure must not close the window
+    # the operator is reading it in.
+    Complete-Wizard 1
 }
 
 function Initialize-Log {
@@ -177,7 +214,11 @@ function Invoke-Compose {
     param(
         [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments = @()
     )
-    $all = @('compose') + @ComposeArgs + @($Arguments)
+    # `$script:ComposeArgs`, not `@ComposeArgs`: splatting is only valid as a
+    # command argument, and this is an expression. Writing `@ComposeArgs`
+    # here was a parse error, so the whole file failed to load and none of
+    # its error handling ever ran.
+    $all = @('compose') + @($script:ComposeArgs) + @($Arguments)
     return (Invoke-Native -FilePath 'docker' -Arguments $all)
 }
 
@@ -922,31 +963,44 @@ if (-not $Stage) {
     if (-not $Stage) { $Stage = '1' }
 }
 
-switch ($Stage) {
-    '1' {
-        Resolve-PrepareBuild
-        Invoke-StageRebuild
-        Invoke-AskAdmin
-        Invoke-RunMenu -Preset $Data
-        Write-Say ''
-        Write-Say "Open http://127.0.0.1:$APP_PORT/ and sign in."
-    }
-    '2' {
-        Invoke-StageStart
-        Invoke-RunMenu -Preset $Data
-    }
-    '3' {
-        Resolve-PrepareBuild
-        Invoke-StageRebuild
-        Invoke-RunMenu -Preset $Data
-    }
-    '4' { Invoke-StageData }
-    '5' { Invoke-StageStatus }
-    '6' { Write-Say 'Nothing was done.' }
-    default {
-        Write-Warn 'Not a menu option. Nothing was run.'
-        exit 1
+try {
+    switch ($Stage) {
+        '1' {
+            Resolve-PrepareBuild
+            Invoke-StageRebuild
+            Invoke-AskAdmin
+            Invoke-RunMenu -Preset $Data
+            Write-Say ''
+            Write-Say "Open http://127.0.0.1:$APP_PORT/ and sign in."
+        }
+        '2' {
+            Invoke-StageStart
+            Invoke-RunMenu -Preset $Data
+        }
+        '3' {
+            Resolve-PrepareBuild
+            Invoke-StageRebuild
+            Invoke-RunMenu -Preset $Data
+        }
+        '4' { Invoke-StageData }
+        '5' { Invoke-StageStatus }
+        '6' { Write-Say 'Nothing was done.' }
+        default {
+            Write-Warn 'Not a menu option. Nothing was run.'
+            Complete-Wizard 1
+        }
     }
 }
+catch {
+    # Dot-sourced: the file stops here, the operator's window stays open, and
+    # the code is left where they can look at it. Everything reaching this
+    # point is a stop the wizard asked for or a bug; either way the session
+    # should survive and the message above says which.
+    $global:BEBINCHI_WIZARD_EXIT = 1
+    Write-Say ''
+    Write-Say 'The wizard stopped. The message above says why.'
+    return
+}
 
-exit 0
+$global:BEBINCHI_WIZARD_EXIT = 0
+Complete-Wizard 0

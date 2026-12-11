@@ -389,7 +389,66 @@ def test_docker_arguments_are_data_not_parameter_names(ps1: str) -> None:
     assert "[Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments = @()" in body
     # Forwarded as one named array, so Invoke-Native never re-parses it.
     assert "Invoke-Native -FilePath 'docker' -Arguments $all" in body
-    assert "$all = @('compose') + @ComposeArgs + @($Arguments)" in body
+    assert "$all = @('compose') + @($script:ComposeArgs) + @($Arguments)" in body
+
+
+def test_no_splatting_inside_an_expression(ps1: str) -> None:
+    """`@Name` is legal only as a command argument, and this file is a script.
+
+    A real Windows run failed at *parse* time on
+
+        $all = @('compose') + @ComposeArgs + @($Arguments)
+
+    with `SplattingNotPermitted`. A parse error means the file never loads, so
+    none of its error handling runs and the operator gets a raw parser dump
+    instead of the wizard. Every invocation of the script is a fresh chance to
+    reintroduce it, so it is checked here rather than remembered.
+
+    Note for whoever changes the checking tool: the tree-sitter PowerShell
+    grammar accepts `@Name` inside an expression (verified against this exact
+    line), so a green parse is not evidence. This rule is.
+    """
+    import re
+
+    offenders = []
+    for number, line in enumerate(ps1.splitlines(), 1):
+        if line.strip().startswith("#"):
+            continue
+        for match in re.finditer(r"@([A-Za-z_][A-Za-z0-9_:]*)", line):
+            before = line[: match.start()].rstrip()
+            if not before:
+                continue
+            # `@(` `@{` `@"` `@'` are literals; a splat after an operator is
+            # what PowerShell refuses to parse.
+            if before[-1] in "=+-*,([{|:;":
+                offenders.append((number, line.strip()))
+    assert not offenders, f"splatting inside an expression: {offenders}"
+
+
+def test_that_rule_actually_catches_the_bug_it_was_written_for(ps1: str) -> None:
+    """A lint that cannot fail is decoration.
+
+    This is the line the Windows parser rejected with `SplattingNotPermitted`,
+    and the valid splat that sits as a command argument two functions away.
+    Both are fed through the same rule the test above uses, so the rule cannot
+    quietly rot into something that passes everything.
+    """
+    import re
+
+    def offenders(text: str) -> list[str]:
+        found = []
+        for line in text.splitlines():
+            if line.strip().startswith("#"):
+                continue
+            for match in re.finditer(r"@([A-Za-z_][A-Za-z0-9_:]*)", line):
+                before = line[: match.start()].rstrip()
+                if before and before[-1] in "=+-*,([{|:;":
+                    found.append(match.group(0))
+        return found
+
+    assert offenders("$all = @('compose') + @ComposeArgs + @($Arguments)") == ["@ComposeArgs"]
+    assert offenders("--seed $seedIn @labelsArgs --out x") == []
+    assert offenders("Write-Host @args2") == []
 
 
 def test_the_native_runner_takes_its_arguments_positionally(ps1: str) -> None:
@@ -716,10 +775,44 @@ def test_help_does_not_need_docker(ps1: str) -> None:
     assert body.index("Show-Help") < body.index("Assert-Docker")
 
 
-def test_write_die_actually_exits(ps1: str) -> None:
-    """A "die" that returns would let the wizard continue past the failure."""
+def test_the_root_is_found_when_the_file_is_dot_sourced(ps1: str) -> None:
+    r""". .\scripts\docker-wizard.ps1` is how it gets tried from a terminal.
+
+    `$MyInvocation.MyCommand.Path` is empty on Windows PowerShell 5.1 for a
+    dot-sourced file, so `$Root` became the current directory: `.env` would be
+    read from and written to wherever the operator happened to be standing.
+    """
+    body = ps1[ps1.index("$ScriptPath = $PSCommandPath"):ps1.index("$Root = Split-Path -Parent $ScriptDir")]
+    assert "if (-not $ScriptPath)" in body, "a missing path must stop, not fall back to cwd"
+    assert "Cannot determine the repository root." in body
+    # The old form must not be what builds the path any more.
+    assert "$ScriptDir = Split-Path -Parent $MyInvocation" not in ps1
+
+
+def test_a_failure_does_not_close_a_dot_sourced_window(ps1: str) -> None:
+    """The reported run was dot-sourced, so `exit` would have killed the tab."""
+    assert "$script:WizardDotSourced" in ps1
+    entry = ps1[ps1.index("$script:WizardDotSourced = "):]
+    assert "$MyInvocation.InvocationName -eq '.'" in entry.split("\n", 1)[0]
+    tail = ps1[ps1.index("try {"):]
+    assert "catch {" in tail
+    assert "return" in tail[tail.index("catch {"):], "the session has to survive"
+
+
+def test_write_die_actually_stops_the_script(ps1: str) -> None:
+    """A "die" that returns would let the wizard continue past the failure.
+
+    It goes through Complete-Wizard rather than calling `exit` itself, because
+    `exit` from a dot-sourced file closes the operator's window. What matters
+    is that the whole stack unwinds, which `throw` does and `return` does not:
+    Write-Die is called from inside about twenty functions.
+    """
     body = ps1[ps1.index("function Write-Die"):ps1.index("function Initialize-Log")]
-    assert "exit 1" in body
+    assert "Complete-Wizard 1" in body
+    assert "exit 1" not in body, "an exit here would close a dot-sourced session"
+    complete = ps1[ps1.index("function Complete-Wizard"):ps1.index("function Write-Die")]
+    assert "throw" in complete, "a dot-sourced run must unwind, not return"
+    assert "exit $Code" in complete, "the .bat launcher needs a real exit code"
 
 
 def test_the_readiness_wait_caps_at_180_seconds(ps1: str) -> None:
