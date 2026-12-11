@@ -21,6 +21,12 @@ setlocal
 title BebinChi - Windows setup
 cd /d "%~dp0"
 
+REM `cd /d "%~dp0"` is quoted because the checkout can live under a path with
+REM spaces in it, which is normal on a Windows desktop. The codepage is
+REM deliberately left alone: `chcp 65001` makes `goto`/`call` behave oddly in
+REM some console hosts, and this file's job is to stay boring and reliable.
+REM PowerShell writes its own output, so it does not depend on this setting.
+
 where powershell >nul 2>&1
 if errorlevel 1 goto no_powershell
 
