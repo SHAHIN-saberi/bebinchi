@@ -99,17 +99,37 @@ find out that four separate scripts need running in a specific order:
 
 | Option | Runs | Needs |
 |---|---|---|
-| 1 — collect | `google_drive/collect_wikidata_seed.py` | internet |
-| 2 — import | `scripts/import_catalogue.py` | the seed; writes `data/derived/` and `data/review/` |
-| 3 — load | `scripts/load_catalogue.py` | `catalogue.json` |
-| 4 — train | `prepare_movielens.py`, `build_models.py`, `train_stage1.py`, `train_stage2.py`, `--check` | MovieLens `ratings.csv` |
-| 5 | all of the above in order | |
-| 6 | nothing | |
+| 1 — download | `scripts/fetch_data.py` on the host | internet; ~1 MB or ~250 MB |
+| 2 — collect | `google_drive/collect_wikidata_seed.py` | internet |
+| 3 — import | `scripts/import_catalogue.py` | the seed; writes `data/derived/` and `data/review/` |
+| 4 — load | `scripts/load_catalogue.py` | `catalogue.json` |
+| 5 — train | `prepare_movielens.py`, `build_models.py`, `train_stage1.py`, `train_stage2.py`, `--check` | a downloaded `ratings.csv` |
+| 6 | all of the above in order | |
+| 7 | nothing | |
 
-Options 2–4 accept a path and fall back to the documented default, so a run
-that used option 1 can be finished by pressing Enter three times. The default
-is only offered when the file is actually there, so pressing Enter cannot hand
-the script a path it already knows is missing.
+The download is first because everything after it can run unattended once it
+is done. It offers two sizes:
+
+| Dataset | Ratings | Titles | Size | Use |
+|---|---|---|---|---|
+| `ml-latest-small` | 100k | 9k | ~1 MB | proves the whole pipeline in seconds |
+| `ml-25m` | 25M | 62k | ~250 MB | what the specification's numbers assume |
+
+Small is the default: a first run that takes 20 minutes on a hotel wifi before
+the operator has seen anything work is a failed first run. The 25M set is one
+keypress away when the machine and the link can take it.
+
+The download runs **on the host**, not in the container, and writes to
+`data/raw/ml-25m/` or `data/raw/ml-latest-small/`. It is resumable: a dropped
+connection leaves a `.part` file, and running the step again continues from the
+byte it reached instead of starting the 250 MB over. An archive that is already
+unpacked is not downloaded again.
+
+Options 3–5 accept a path and fall back to the documented default, so a run
+that used option 1 can be finished by pressing Enter. The trainer checks both
+dataset folders itself, so a downloaded file is used without being asked for.
+The default is only offered when the file is actually there, so pressing Enter
+cannot hand the script a path it already knows is missing.
 
 Everything runs **inside the container**, where Neo4j and the pinned LightFM
 build live. The image does not contain `data/` or `datasets/` (they are
@@ -447,7 +467,10 @@ Two inputs are not in the repository, and both are deliberate:
 # the seed, if you do not already have it (writes ~1,800 works)
 python google_drive/collect_wikidata_seed.py
 
-# interactions from MovieLens 25M (download ratings.csv from grouplens.org first)
+# the ratings, without leaving the terminal (menu option 1 does this for you)
+python scripts/fetch_data.py --set ml-25m
+
+# interactions from MovieLens 25M
 python scripts/prepare_movielens.py \
   --ratings data/raw/ml-25m/ratings.csv \
   --out data/raw/interactions.csv

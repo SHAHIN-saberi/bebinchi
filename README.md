@@ -55,6 +55,12 @@ Wikidata seed, import it, load it into the graph, train, or all of them.
 `docs/runbook.md` covers the first-run failure modes, everyday commands,
 backup/restore and training.
 
+The wizard's first data option downloads the MovieLens ratings itself, in two
+sizes: `ml-latest-small` (~1 MB, proves the whole pipeline in seconds) and
+`ml-25m` (~250 MB, what the specification's numbers assume). The download runs
+on the host, resumes a dropped connection instead of restarting, and skips
+anything already unpacked. No manual trip to grouplens.org is needed.
+
 **Windows notes.** Docker Desktop is required and must be running; the wizard
 checks that before doing anything, because a stopped Docker Desktop turns every
 later command into a one-minute timeout. `curl.exe` ships with Windows 10 1803
@@ -69,7 +75,7 @@ out with CRLF fails with `bad interpreter: /bin/bash^M`.
 ## Tests
 
 ```bash
-# backend/API + supervisor + scripts + ML path: 173 (171 + 1 skip without LightFM)
+# backend/API + supervisor + scripts + ML path: 285 (+1 skipped without LightFM)
 BBCHI_ALLOW_INSECURE_DEV=1 python -m pytest tests -q
 
 # frontend: 54 unit + 18 component tests

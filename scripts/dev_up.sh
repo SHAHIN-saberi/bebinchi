@@ -24,8 +24,18 @@ say()  { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 
-command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH."
-docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not available."
+# The download step is the one thing that runs before there is any container,
+# and on a machine where Docker is still being installed it must keep working:
+# it only needs python3 and a network. Everything else is checked here, once.
+needs_docker() {
+  [[ "${2:-}" == "download" ]] && return 1
+  [[ "${1:-}" == "4" && "${2:-}" == "download" ]] && return 1
+  return 0
+}
+if needs_docker "${1:-}" "${2:-}"; then
+  command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH."
+  docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not available."
+fi
 
 prepare_build() {
   if [[ -f "$ENV_FILE" ]]; then
@@ -165,11 +175,19 @@ case "$stage" in
     wait_ready || { warn "Not ready in 180 s. Last container logs:"; docker compose "${compose_args[@]}" logs --tail 40 app || true; exit 1; }
     ;;
   4)
-    if ! docker compose "${compose_args[@]}" exec -T app true >/dev/null 2>&1; then
-      warn "The container is not running; the data steps cannot reach it."
-      say "Run option 1 or 2 first."
-      exit 1
+    # The download step runs on the host and needs no container, so it must be
+    # reachable before anything has been started: that is when the data is
+    # first needed. Everything after it is checked again, in run_menu.
+    if [[ "${2:-}" != "download" ]]; then
+      if ! docker compose "${compose_args[@]}" exec -T app true >/dev/null 2>&1; then
+        warn "The container is not running; the data steps cannot reach it."
+        say "Run option 1 or 2 first, or 'dev_up.sh 4 download' for just the data."
+        exit 1
+      fi
     fi
+    # A download-only run is handled after the menu is defined, because bash
+    # has not read `run_menu` yet at this point in the file. It falls through
+    # to the block below `run_menu`'s definition.
     ;;
   5)
     docker compose "${compose_args[@]}" ps || true
@@ -180,27 +198,31 @@ case "$stage" in
   *) warn "Not a menu option; nothing was run."; exit 1 ;;
 esac
 
-say "Ready: http://127.0.0.1:${APP_PORT}/"
+# Stages 1-3 started (or found) the app, so they can offer the admin and then
+# the banner. Stage 4 is the data menu: it may have been reached without a
+# container at all, and stage 5 already printed what it came to print.
+if [[ "$stage" != "4" && "$stage" != "5" ]]; then
 
-say ""
-printf 'Create the first application administrator now? [y/N] '
-read -r answer || answer="n"
-case "$answer" in
-  y|Y)
-    printf 'Initial administrator email: '
-    read -r admin_email || die "No email was read."
-    printf 'Password (not echoed, at least 10 characters): '
-    read -rs admin_password || die "No password was read."
-    printf '\n'
-    printf '%s\n%s\n' "$admin_email" "$admin_password" \
-      | docker compose "${compose_args[@]}" exec -T app \
-          python apps/api/manage.py bootstrap_admin
-    unset admin_password
-    ;;
-  *)
-    say "Skipped. Rerun this script later to create it."
-    ;;
-esac
+  say ""
+  printf 'Create the first application administrator now? [y/N] '
+  read -r answer || answer="n"
+  case "$answer" in
+    y|Y)
+      printf 'Initial administrator email: '
+      read -r admin_email || die "No email was read."
+      printf 'Password (not echoed, at least 10 characters): '
+      read -rs admin_password || die "No password was read."
+      printf '\n'
+      printf '%s\n%s\n' "$admin_email" "$admin_password" \
+        | docker compose "${compose_args[@]}" exec -T app \
+            python apps/api/manage.py bootstrap_admin
+      unset admin_password
+      ;;
+    *)
+      say "Skipped. Rerun this script later to create it."
+      ;;
+  esac
+fi
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +279,45 @@ ask_path() {
   fi
   read -r answer || answer=""
   printf '%s\n' "${answer:-$default}"
+}
+
+step_download() {
+  # On the host, not in the container: the file is up to 250 MB and the
+  # trainers read it from data/raw after it has been copied in.
+  local which set
+  say ""
+  say "Which MovieLens data do you want?"
+  say "  1) ml-latest-small   100k ratings,   9k titles,  ~1 MB   seconds"
+  say "  2) ml-25m            25M ratings,   62k titles,  ~250 MB  slow"
+  say "  3) Cancel"
+  printf 'Choice [1]: '
+  read -r which || which="1"
+  case "${which:-1}" in
+    1) set="ml-latest-small" ;;
+    2) set="ml-25m" ;;
+    *) say "Nothing downloaded."; return 0 ;;
+  esac
+  say "Downloading $set. A dropped connection resumes where it stopped."
+  if ! python3 "$ROOT/scripts/fetch_data.py" --set "$set"; then
+    warn "The download did not finish."
+    say "Run this step again and it continues from the byte it reached."
+    return 1
+  fi
+  say ""
+  say "The train step finds this file without being asked."
+}
+
+# Both dataset folders are checked: the small one is what the download step
+# offers first, and the 25M path is what the runbook documents.
+find_ratings() {
+  local name
+  for name in ml-25m ml-latest-small; do
+    if [[ -f "$ROOT/data/raw/$name/ratings.csv" ]]; then
+      printf '%s' "$ROOT/data/raw/$name/ratings.csv"
+      return 0
+    fi
+  done
+  return 1
 }
 
 step_wikidata() {
@@ -319,10 +380,17 @@ step_load() {
 }
 
 step_train() {
+  # The interactive menu can reach this with no container, where every command
+  # below would fail one at a time with a Docker error rather than one sentence.
+  if ! docker compose "${compose_args[@]}" exec -T app true >/dev/null 2>&1; then
+    warn "The container is not running; the trainers cannot reach it."
+    say "Start it with option 1 or 2 from the first menu, then come back."
+    return 1
+  fi
   say "Training the models."
   local ratings interactions
   ratings="$(ask_path 'MovieLens ratings.csv (blank to skip stage-1 data)' \
-    "$(default_if_exists "$ROOT/data/raw/ml-25m/ratings.csv")")"
+    "$(default_if_exists "$(find_ratings)")")"
   if [[ -n "$ratings" && -f "$ratings" ]]; then
     local inside
     inside="$(push_in "$ratings" ratings.csv)"
@@ -348,29 +416,49 @@ step_train() {
 
 # The menu. Each entry is a label plus the function it runs.
 run_menu() {
-  local choice
-  say ""
-  say "What would you like to do?"
-  say "  1) Collect the Wikidata seed          (needs internet)"
-  say "  2) Import the seed into catalogue.json (writes data/review/)"
-  say "  3) Load catalogue.json into the graph  (required before the app shows titles)"
-  say "  4) Train the models                   (needs MovieLens ratings.csv)"
-  say "  5) All of the above, in order"
-  say "  6) Nothing — just finish setup"
-  printf 'Choice [6]: '
-  read -r choice || choice="6"
-  case "${choice:-6}" in
-    1) step_wikidata ;;
-    2) step_import ;;
-    3) step_load ;;
-    4) step_train ;;
-    5) step_wikidata; step_import; step_load; step_train ;;
-    6) say "Nothing else to do." ;;
+  # An optional preset skips the prompt, mirroring `-Data download` on the
+  # Windows side: `dev_up.sh 4 download` is the non-interactive form.
+  local choice="${1:-}"
+  if [[ -z "$choice" ]]; then
+    say ""
+    say "What would you like to do?"
+    say "  1) Download the MovieLens ratings     (needed before training)"
+    say "  2) Collect the Wikidata seed          (needs internet)"
+    say "  3) Import the seed into catalogue.json (writes data/review/)"
+    say "  4) Load catalogue.json into the graph  (required before the app shows titles)"
+    say "  5) Train the models                   (needs option 1 done)"
+    say "  6) All of the above, in order"
+    say "  7) Nothing — just finish setup"
+    printf 'Choice [7]: '
+    read -r choice || choice="7"
+    choice="${choice:-7}"
+  fi
+  case "$choice" in
+    1) step_download ;;
+    2) step_wikidata ;;
+    3) step_import ;;
+    4) step_load ;;
+    5) step_train ;;
+    6) step_download; step_wikidata; step_import; step_load; step_train ;;
+    7) say "Nothing else to do." ;;
+    download) step_download ;;
+    collect) step_wikidata ;;
+    import) step_import ;;
+    load) step_load ;;
+    train) step_train ;;
     *) warn "Not a menu option; nothing was run." ;;
   esac
 }
 
-run_menu
+if [[ "$stage" == "4" && "${2:-}" == "download" ]]; then
+  # Straight to the download and out: the app was never touched, so the
+  # "Ready" banner and the admin prompt below would both be lies.
+  run_menu download
+  exit 0
+fi
 
+run_menu "${2:-}"
+
+say "Ready: http://127.0.0.1:${APP_PORT}/"
 say ""
 say "Open http://127.0.0.1:${APP_PORT}/ and sign in."

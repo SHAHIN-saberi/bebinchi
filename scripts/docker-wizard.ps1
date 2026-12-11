@@ -564,10 +564,61 @@ function Invoke-StepLoad {
     if ($code -ne 0) { Write-Die 'The load failed and nothing was written.' }
 }
 
+function Invoke-StepDownload {
+    # Runs on the host, not in the container: the file is 250 MB and the
+    # container has no business fetching it, and the trainers read it from
+    # `data/raw/` after it has been copied in.
+    Write-Say ''
+    Write-Say 'Which MovieLens data do you want?'
+    Write-Host '  1) ml-latest-small   100k ratings,   9k titles,  ~1 MB   seconds'
+    Write-Host '  2) ml-25m            25M ratings,   62k titles,  ~250 MB  slow'
+    Write-Host '  3) Cancel'
+    $which = Read-Host 'Choice, default 1'
+    if (-not $which) { $which = '1' }
+    switch ($which) {
+        '1' { $set = 'ml-latest-small' }
+        '2' { $set = 'ml-25m' }
+        default { Write-Say 'Nothing downloaded.'; return }
+    }
+
+    Write-Say "Downloading $set. A dropped connection resumes where it stopped."
+    $script = Join-Path $ScriptDir 'fetch_data.py'
+    & python $script --set $set
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn 'The download did not finish.'
+        Write-Say "Run this step again and it continues from the byte it reached:"
+        Write-Say "  python `"$script`" --set $set"
+        return
+    }
+    Write-Say ''
+    Write-Say 'The train step will find this file without being asked.'
+}
+
+function Find-Ratings {
+    # Both dataset folders are checked: the small one is what the download
+    # step offers first, and the 25M path is what the runbook documents.
+    foreach ($name in @('ml-25m', 'ml-latest-small')) {
+        $candidate = Join-Path $Root "data/raw/$name/ratings.csv"
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return ''
+}
+
 function Invoke-StepTrain {
+    # Reachable from the interactive menu without a container, where every
+    # command below would fail one at a time with a Docker error instead of
+    # one clear sentence.
+    if (-not (Test-ContainerRunning)) {
+        Write-Warn 'The container is not running, so the trainers cannot reach it.'
+        Write-Say 'Start it with option 1 or 2 from the first menu, then come back.'
+        return
+    }
     Write-Say 'Training the models.'
-    $ratings = Read-PathOrDefault -Prompt 'MovieLens ratings.csv, blank to skip' `
-        -Default (Join-Path $Root 'data/raw/ml-25m/ratings.csv')
+    # A downloaded dataset is found here without a prompt. Only when there is
+    # none does the operator get asked for a path, which keeps the common
+    # case from looking like the wizard forgot what it just downloaded.
+    $found = Find-Ratings
+    $ratings = Read-PathOrDefault -Prompt 'MovieLens ratings.csv, blank to skip' -Default $found
     if (-not $ratings) {
         Write-Warn 'No ratings.csv, so there is nothing to train on. Skipping the trainers.'
         return
@@ -617,23 +668,29 @@ function Invoke-RunMenu {
     if (-not $choice) {
         Write-Say ''
         Write-Say 'What would you like to do?'
-        Write-Host '  1) Collect the Wikidata seed           needs internet'
-        Write-Host '  2) Import the seed into catalogue.json  writes data\review\'
-        Write-Host '  3) Load catalogue.json into the graph   required before the app shows titles'
-        Write-Host '  4) Train the models                    needs MovieLens ratings.csv'
-        Write-Host '  5) All of the above, in order'
-        Write-Host '  6) Nothing, just finish setup'
-        $choice = Read-Host 'Choice, default 6'
-        if (-not $choice) { $choice = '6' }
+        Write-Host '  1) Download the MovieLens ratings      needed before training'
+        Write-Host '  2) Collect the Wikidata seed           needs internet'
+        Write-Host '  3) Import the seed into catalogue.json  writes data\review\'
+        Write-Host '  4) Load catalogue.json into the graph   required before the app shows titles'
+        Write-Host '  5) Train the models                    needs option 1 done'
+        Write-Host '  6) All of the above, in order'
+        Write-Host '  7) Nothing, just finish setup'
+        $choice = Read-Host 'Choice, default 7'
+        if (-not $choice) { $choice = '7' }
     }
 
     switch ($choice) {
-        '1' { Invoke-StepWikidata }
-        '2' { Invoke-StepImport }
-        '3' { Invoke-StepLoad }
-        '4' { Invoke-StepTrain }
-        '5' {
+        '1' { Invoke-StepDownload }
+        '2' { Invoke-StepWikidata }
+        '3' { Invoke-StepImport }
+        '4' { Invoke-StepLoad }
+        '5' { Invoke-StepTrain }
+        '6' {
             try {
+                # Download first: "all of it" without ratings skips the
+                # trainers with a warning, and the operator then has to run
+                # the whole sequence again to get them.
+                Invoke-StepDownload
                 Invoke-StepWikidata
                 Invoke-StepImport
                 Invoke-StepLoad
@@ -644,12 +701,13 @@ function Invoke-RunMenu {
                 throw
             }
         }
-        '6' { Write-Say 'Nothing else to do.' }
+        '7' { Write-Say 'Nothing else to do.' }
+        'download' { Invoke-StepDownload }
         'collect' { Invoke-StepWikidata }
         'import' { Invoke-StepImport }
         'load' { Invoke-StepLoad }
         'train' { Invoke-StepTrain }
-        'all' { Invoke-RunMenu -Preset '5' }
+        'all' { Invoke-RunMenu -Preset '6' }
         'none' { Write-Say 'Nothing else to do.' }
         default { Write-Warn 'Not a menu option. Nothing was run.' }
     }
@@ -703,13 +761,25 @@ function Invoke-StageStatus {
     Write-Say 'The same output is in setup-log.txt.'
 }
 
-function Invoke-StageData {
+function Test-ContainerRunning {
     # `exec` is the honest test: it fails when nothing is running, and it
     # needs no parsing of `ps` output or container-name formats.
     $code = Invoke-Compose exec -T $APP_SERVICE true
-    if ($code -ne 0) {
-        Write-Warn 'The container is not running, so the data steps cannot reach it.'
-        Write-Say 'Run option 1 or 2 from the first menu.'
+    return ($code -eq 0)
+}
+
+function Invoke-StageData {
+    # The download step runs on the host and needs no container, so the
+    # liveness check must not stand in front of the whole menu: a first-time
+    # operator needs the data before there is anything to run it in.
+    #
+    # An empty $Data means the menu is about to be shown, and option 1 in it
+    # is the download. Refusing here would hide that option from exactly the
+    # person who needs it, so the check is left to the step that runs.
+    $needsContainer = @('2', '3', '4', '5', '6', 'collect', 'import', 'load', 'train', 'all') -contains $Data
+    if ($Data -and $needsContainer -and -not (Test-ContainerRunning)) {
+        Write-Warn 'The container is not running, so this step cannot reach it.'
+        Write-Say 'Run option 1 or 2 from the first menu, or download the data with -Data download.'
         return
     }
     Invoke-RunMenu -Preset $Data
@@ -730,7 +800,8 @@ function Show-Help {
     Write-Say '  dev_up.bat 5          status and the last 40 log lines'
     Write-Say '  dev_up.bat 6          quit'
     Write-Say ''
-    Write-Say '  dev_up.bat 4 -Data train    run one data step without the menu'
+    Write-Say '  dev_up.bat 4 -Data download  fetch the ratings without the menu'
+    Write-Say '  dev_up.bat 4 -Data train     run one data step without the menu'
     Write-Say ''
     Write-Say 'Environment:'
     Write-Say '  BBCHI_MIRROR          pin a registry mirror instead of probing'

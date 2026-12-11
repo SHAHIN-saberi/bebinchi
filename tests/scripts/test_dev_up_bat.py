@@ -442,9 +442,10 @@ def test_status_and_quit_touch_nothing(ps1: str) -> None:
         assert "up -d" not in block, f"{name} must not start anything"
 
 
-def test_the_data_menu_has_the_same_six_options_as_the_shell_wizard(ps1: str, ) -> None:
+def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> None:
     sh = (SCRIPTS / "dev_up.sh").read_text(encoding="utf-8")
     for needle in (
+        "Download the MovieLens ratings",
         "Collect the Wikidata seed",
         "Import the seed into catalogue.json",
         "Load catalogue.json into the graph",
@@ -455,8 +456,68 @@ def test_the_data_menu_has_the_same_six_options_as_the_shell_wizard(ps1: str, ) 
         assert needle in sh, f"the shell data menu is missing {needle!r}"
 
 
-def test_the_data_menu_is_not_offered_against_a_dead_container(ps1: str) -> None:
+def test_the_data_menu_offers_a_download_first(ps1: str) -> None:
+    """The ratings have to be obtainable from the wizard, not from a browser."""
+    body = ps1[ps1.index("function Invoke-StepDownload"):ps1.index("function Find-Ratings")]
+    assert "fetch_data.py" in body
+    assert "--set" in body
+    # Downloaded on the host: pushing 250 MB through `docker exec` would be
+    # slower and would leave the file only inside the container.
+    assert "exec" not in body
+    assert "python " in body
+
+
+def test_the_download_offers_both_datasets_and_a_way_out(ps1: str) -> None:
+    body = ps1[ps1.index("function Invoke-StepDownload"):ps1.index("function Find-Ratings")]
+    assert "ml-latest-small" in body
+    assert "ml-25m" in body
+    assert "Cancel" in body
+    # A mistyped choice must not start a 250 MB download.
+    assert "default { Write-Say 'Nothing downloaded.'; return }" in body
+
+
+def test_the_shell_wizard_downloads_the_same_two_datasets() -> None:
+    sh = (SCRIPTS / "dev_up.sh").read_text(encoding="utf-8")
+    body = sh[sh.index("step_download() {"):sh.index("find_ratings() {")]
+    for needle in ("ml-latest-small", "ml-25m", "fetch_data.py", "Cancel"):
+        assert needle in body, f"the shell download step is missing {needle!r}"
+
+
+def test_a_failed_download_says_how_to_resume(ps1: str) -> None:
+    """fetch_data.py resumes a partial file; the wizard has to say so."""
+    body = ps1[ps1.index("function Invoke-StepDownload"):ps1.index("function Find-Ratings")]
+    assert "continues from the byte it reached" in body
+    assert "$LASTEXITCODE" in body
+
+
+def test_the_trainer_finds_a_downloaded_dataset_without_a_prompt(ps1: str) -> None:
+    find = ps1[ps1.index("function Find-Ratings"):ps1.index("function Invoke-StepTrain")]
+    assert "data/raw/$name/ratings.csv" in find
+    for name in ("ml-25m", "ml-latest-small"):
+        assert name in find, f"Find-Ratings ignores {name!r}"
+    train = ps1[ps1.index("function Invoke-StepTrain"):ps1.index("function Invoke-RunMenu")]
+    assert "-Default $found" in train
+
+
+def test_all_of_the_above_downloads_before_training(ps1: str) -> None:
+    body = ps1[ps1.index("switch ($choice) {"):]
+    all_block = body[body.index("'6' {"):body.index("'7' {")]
+    assert all_block.index("Invoke-StepDownload") < all_block.index("Invoke-StepTrain")
+
+
+def test_the_download_needs_no_running_container(ps1: str) -> None:
+    """A first-time operator needs the data before anything is running."""
     body = ps1[ps1.index("function Invoke-StageData"):ps1.index("function Show-Help")]
+    assert "Test-ContainerRunning" in body
+    # The download is checked against the list of container-bound steps, not
+    # in front of the whole menu.
+    assert "$needsContainer" in body
+    assert "'download'" not in body.split("$needsContainer =", 1)[1].split("\n", 1)[0], \
+        "the download must not be in the list that requires a container"
+
+
+def test_the_data_menu_is_not_offered_against_a_dead_container(ps1: str) -> None:
+    body = ps1[ps1.index("function Test-ContainerRunning"):ps1.index("function Show-Help")]
     assert "exec -T" in body
     assert "container is not running" in body
 

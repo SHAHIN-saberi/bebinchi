@@ -46,6 +46,11 @@ def bash(body: str, stdin: str = "", env: dict[str, str] | None = None) -> str:
         die()  { printf 'DIE %s\\n' "$*" >&2; exit 1; }
 
         in_container() { printf 'EXEC %s\\n' "$*"; }
+        # The download step runs the host's python, not the container's.
+        python3() {
+          printf 'PYTHON %s\\n' "$*"
+          return "${STUB_DOWNLOAD_RC:-0}"
+        }
         docker() {
           printf 'DOCKER %s\\n' "$*"
           # `compose cp` and `exec ... mkdir` are the only uses that matter.
@@ -61,6 +66,8 @@ def bash(body: str, stdin: str = "", env: dict[str, str] | None = None) -> str:
         source <(sed -n '/^push_in()/,/^}}/p' {SCRIPT})
         source <(sed -n '/^pull_out()/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_wikidata/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^step_download/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^find_ratings/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_import/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_load/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_train/,/^}}/p' {SCRIPT})
@@ -99,6 +106,7 @@ def test_the_menu_offers_every_pipeline_step(wizard: str) -> None:
     """A step that exists but is not offered may as well not exist."""
     menu = wizard[wizard.index("# The menu"):]
     for label in (
+        "Download the MovieLens ratings",
         "Collect the Wikidata seed",
         "Import the seed into catalogue.json",
         "Load catalogue.json into the graph",
@@ -107,11 +115,64 @@ def test_the_menu_offers_every_pipeline_step(wizard: str) -> None:
         assert label in menu, label
 
 
-def test_menu_six_runs_nothing() -> None:
-    out = bash("run_menu", stdin="6\n")
+def test_menu_seven_runs_nothing() -> None:
+    out = bash("run_menu", stdin="7\n")
     assert "Nothing else to do." in out
     assert "EXEC" not in out
     assert "DOCKER" not in out
+    assert "PYTHON" not in out
+
+
+def test_the_download_is_a_menu_choice() -> None:
+    """The operator should not have to leave the wizard to get the data."""
+    out = bash("run_menu", stdin="1\n1\n")
+    assert "fetch_data.py" in out
+    assert "--set ml-latest-small" in out
+
+
+def test_the_download_offers_the_big_dataset_too() -> None:
+    out = bash("run_menu", stdin="1\n2\n")
+    assert "--set ml-25m" in out
+
+
+def test_cancelling_the_download_runs_nothing() -> None:
+    out = bash("run_menu", stdin="1\n3\n")
+    assert "Nothing downloaded." in out
+    assert "PYTHON" not in out
+
+
+def test_a_failed_download_is_reported_and_does_not_abort_the_menu() -> None:
+    out = bash("run_menu", stdin="1\n1\n", env={"STUB_DOWNLOAD_RC": "1"})
+    assert "did not finish" in out
+
+
+def test_train_finds_the_small_dataset_when_it_is_the_one_present(tmp_path) -> None:
+    """`fetch_data.py` defaults to ml-latest-small; the trainer must follow it."""
+    root = tmp_path / "repo"
+    (root / "data/raw/ml-latest-small").mkdir(parents=True)
+    (root / "data/raw/ml-latest-small/ratings.csv").write_text("userId\n")
+    out = bash(f'ROOT={root}; find_ratings', stdin="")
+    assert "ml-latest-small/ratings.csv" in out
+
+
+def test_a_preset_skips_the_prompt() -> None:
+    """`dev_up.sh 4 download` is the non-interactive form of the menu."""
+    out = bash('run_menu download', stdin="")
+    assert "fetch_data.py" in out
+    assert "What would you like to do?" not in out
+
+
+def test_a_download_only_run_skips_docker_entirely() -> None:
+    """The data is needed on machines where the container is not up yet."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    guard = text[text.index("needs_docker() {"):text.index("prepare_build() {")]
+    assert '[[ "${2:-}" == "download" ]] && return 1' in guard
+    body = text[text.index('if needs_docker "${1:-}" "${2:-}"; then'):]
+    assert body.index("docker compose version") < body.index("fi")
+
+def test_a_preset_still_downloads_the_chosen_size() -> None:
+    out = bash('run_menu 1', stdin="2\n")
+    assert "--set ml-25m" in out
 
 
 def test_an_unknown_choice_runs_nothing_and_says_so() -> None:
@@ -237,7 +298,7 @@ def test_the_shell_wizard_defines_run_menu_before_calling_it() -> None:
     """
     lines = SCRIPT.read_text(encoding="utf-8").splitlines()
     def_line = next(i for i, l in enumerate(lines, 1) if l.startswith("run_menu() {"))
-    calls = [i for i, l in enumerate(lines, 1) if l.strip() == "run_menu"]
+    calls = [i for i, l in enumerate(lines, 1) if l.strip().startswith("run_menu") and not l.startswith("run_menu() {")]
     assert calls, "run_menu is never called"
     for call_line in calls:
         assert def_line < call_line, (
