@@ -71,6 +71,12 @@ export function LoginPage(): React.ReactElement {
           {busy ? "در حال ورود…" : "ورود"}
         </button>
       </form>
+      <p className="mt-6 text-center text-sm text-[var(--color-ink-muted)]">
+        حساب کاربری نداری؟{" "}
+        <a href="/register" className="font-bold text-[var(--color-ink)] underline underline-offset-4">
+          ثبت‌نام کن
+        </a>
+      </p>
     </div>
   );
 }
@@ -184,6 +190,12 @@ export function RegisterPage(): React.ReactElement {
           {busy ? "در حال ساخت…" : "ساخت حساب"}
         </button>
       </form>
+      <p className="mt-6 text-center text-sm text-[var(--color-ink-muted)]">
+        قبلاً حساب ساخته‌ای؟{" "}
+        <a href="/login" className="font-bold text-[var(--color-ink)] underline underline-offset-4">
+          وارد شو
+        </a>
+      </p>
     </div>
   );
 }
