@@ -663,6 +663,16 @@ def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> N
         assert needle in sh, f"the shell data menu is missing {needle!r}"
 
 
+def test_windows_pull_out_creates_parent_and_preserves_existing_data_on_copy_failure(ps1: str) -> None:
+    pull = ps1[ps1.index("function Pull-Out"):ps1.index("function Read-PathOrDefault")]
+    assert "New-Item -ItemType Directory -Force -Path $parent" in pull
+    assert "$stagedPath = Join-Path $parent" in pull
+    assert pull.index("Invoke-Compose cp") < pull.index("if (Test-Path -LiteralPath $HostPath)")
+    assert "The existing host copy was left untouched" in pull
+    assert "return $false" in pull
+    assert "'/app/datasets/raw/wikidata'" in ps1
+
+
 def test_windows_log_lock_is_nonfatal_and_shared_append_is_used(ps1: str) -> None:
     logger = ps1[ps1.index("function Write-LogLines"):ps1.index("function Write-Warn")]
     assert "[IO.FileShare]::ReadWrite" in logger

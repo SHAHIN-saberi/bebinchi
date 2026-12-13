@@ -132,6 +132,16 @@ def test_the_download_is_a_menu_choice() -> None:
     assert "--set ml-latest-small" in out
 
 
+def test_wikidata_copy_uses_collector_workdir_and_does_not_claim_failed_copy() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'pull_out "/app/datasets/raw/wikidata"' in text
+    assert 'pull_out "$IN_CONTAINER_DATA/datasets/raw/wikidata"' not in text
+    body = text[text.index("pull_out() {"):text.index("# Ask for a path")]
+    assert 'mkdir -p "$parent"' in body
+    assert '"$staged"' in body
+    assert "existing host files were left untouched" in body
+
+
 def test_manual_movie_lens_verification_is_a_menu_option(tmp_path: Path) -> None:
     source = tmp_path / "ml-25m.zip"
     source.write_bytes(b"test placeholder")

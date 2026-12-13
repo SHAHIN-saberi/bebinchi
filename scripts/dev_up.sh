@@ -271,14 +271,35 @@ push_in() {
   printf '%s\n' "$IN_CONTAINER_DATA/incoming/$name"
 }
 
-# Pull a container path back to the host, replacing whatever is there.
+# Pull through a sibling staging path so missing parents are created first,
+# and a failed Docker copy never deletes the host's existing data.
 pull_out() {
-  local container_path="$1" host_path="$2"
-  rm -rf "$host_path"
-  mkdir -p "$(dirname "$host_path")"
-  docker compose "${compose_args[@]}" cp \
-    "$APP_SERVICE:$container_path" "$host_path" >/dev/null 2>&1 \
-    || warn "Could not copy back $container_path (it may not have been written)."
+  local container_path="$1" host_path="$2" parent staged backup
+  parent="$(dirname "$host_path")"
+  mkdir -p "$parent"
+  staged="$parent/.bbchi-copy-$(basename "$host_path")-$$-$RANDOM"
+  backup="$parent/.bbchi-backup-$(basename "$host_path")-$$-$RANDOM"
+  if ! docker compose "${compose_args[@]}" cp \
+    "$APP_SERVICE:$container_path" "$staged" >/dev/null 2>&1; then
+    rm -rf "$staged"
+    warn "Could not copy back $container_path; existing host files were left untouched."
+    return 1
+  fi
+  if [[ ! -e "$staged" ]]; then
+    warn "Docker reported success but no staged output exists for $container_path."
+    return 1
+  fi
+  if [[ -e "$host_path" ]]; then
+    mv "$host_path" "$backup" || { rm -rf "$staged"; warn "Could not preserve existing $host_path."; return 1; }
+  fi
+  if mv "$staged" "$host_path"; then
+    rm -rf "$backup"
+    return 0
+  fi
+  [[ -e "$backup" ]] && mv "$backup" "$host_path"
+  rm -rf "$staged"
+  warn "Could not install copied output at $host_path."
+  return 1
 }
 
 # Ask for a path that must exist, with a default the operator can accept.
@@ -379,7 +400,8 @@ step_wikidata() {
   if ! in_container python google_drive/collect_wikidata_seed.py; then
     die "The collector failed. Check the container's network access and rerun."
   fi
-  pull_out "$IN_CONTAINER_DATA/datasets/raw/wikidata" "$ROOT/datasets/raw/wikidata"
+  pull_out "/app/datasets/raw/wikidata" "$ROOT/datasets/raw/wikidata" \
+    || die "Collector succeeded, but the seed could not be copied to the repository."
   say "Seed copied to $ROOT/datasets/raw/wikidata/"
 }
 
@@ -410,8 +432,10 @@ step_import() {
   in_container python scripts/import_catalogue.py \
     --seed "$seed_in" "${labels_in[@]}" \
     --out "$IN_CONTAINER_DATA/data/derived/catalogue.json" || die "Import failed."
-  pull_out "$IN_CONTAINER_DATA/data/derived" "$ROOT/data/derived"
-  pull_out "$IN_CONTAINER_DATA/data/review" "$ROOT/data/review"
+  pull_out "$IN_CONTAINER_DATA/data/derived" "$ROOT/data/derived" \
+    || die "Could not copy catalogue.json back to the repository."
+  pull_out "$IN_CONTAINER_DATA/data/review" "$ROOT/data/review" \
+    || die "Could not copy the review file back to the repository."
   say "catalogue.json -> $ROOT/data/derived/"
   say "Review file -> $ROOT/data/review/ (values the taxonomy does not approve yet)."
 }
@@ -462,7 +486,8 @@ step_train() {
   in_container python scripts/prepare_movielens.py \
     --ratings "$ratings_in" --links "$links_in" --catalogue "$catalogue_in" \
     --out "$IN_CONTAINER_DATA/data/raw/interactions.csv" || die "Preparation failed."
-  pull_out "$IN_CONTAINER_DATA/data/raw/interactions.csv" "$ROOT/data/raw/interactions.csv"
+  pull_out "$IN_CONTAINER_DATA/data/raw/interactions.csv" "$ROOT/data/raw/interactions.csv" \
+    || die "Could not copy prepared interactions back to the repository."
   in_container python scripts/build_models.py \
     --catalogue "$catalogue_in" || die "Build failed."
   in_container python scripts/train_stage1.py \
