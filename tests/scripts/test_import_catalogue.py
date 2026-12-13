@@ -21,7 +21,7 @@ FIELDS = [
     "runtime_minutes", "director_qids", "directors_en", "cast_member_qids",
     "cast_members_en", "voice_actor_qids", "voice_actors_en", "based_on_qids",
     "based_on_titles_en", "series_qids", "series_titles_en", "source",
-    "license", "snapshot_date",
+    "license", "snapshot_date", "imdb_ids", "tmdb_ids",
 ]
 
 
@@ -57,6 +57,16 @@ def test_maps_a_plain_film(importer) -> None:
     assert record["release_year"] == 1999
     assert record["runtime_minutes"] == 120
     assert [g["key"] for g in record["genres"]] == ["drama", "thriller"]
+
+
+def test_external_ids_are_preserved_for_the_training_crosswalk(importer) -> None:
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q100", "title_en": "A Film",
+         "media_types": "film", "imdb_ids": "tt0123456", "tmdb_ids": "456"},
+        {}, importer.Review(),
+    )
+    assert record["imdb_ids"] == ["tt0123456"]
+    assert record["tmdb_ids"] == ["456"]
 
 
 def test_animation_wins_over_its_parent_film(importer) -> None:

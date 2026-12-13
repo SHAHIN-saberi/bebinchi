@@ -116,6 +116,8 @@ for media_type, class_qid in CLASSES:
             'language_qids': set(),
             'country_qids': set(),
             'runtime_minutes': set(),
+            'imdb_ids': set(),
+            'tmdb_ids': set(),
             'director_qids': set(),
             'cast_member_qids': set(),
             'voice_actor_qids': set(),
@@ -166,6 +168,24 @@ for start in range(0, len(all_item_ids), BATCH_SIZE):
             row['runtime_minutes'].add(binding['runtime']['value'])
     time.sleep(0.25)
     print(f'core details: {min(start + BATCH_SIZE, len(all_item_ids))}/{len(all_item_ids)}')
+
+# External identifiers are fetched separately to avoid multiplying the core
+# detail rows by every genre, country, release date, and runtime statement.
+for start in range(0, len(all_item_ids), BATCH_SIZE):
+    batch = all_item_ids[start:start + BATCH_SIZE]
+    query = f'''SELECT ?item ?imdb ?tmdb WHERE {{
+      VALUES ?item {{ {values_block(batch)} }}
+      OPTIONAL {{ ?item wdt:P345 ?imdb. }}
+      OPTIONAL {{ ?item wdt:P4947 ?tmdb. }}
+    }}'''
+    for binding in run_query(query):
+        row = items[qid(binding['item']['value'])]
+        if 'imdb' in binding:
+            row['imdb_ids'].add(binding['imdb']['value'])
+        if 'tmdb' in binding:
+            row['tmdb_ids'].add(binding['tmdb']['value'])
+    time.sleep(0.25)
+    print(f'external IDs: {min(start + BATCH_SIZE, len(all_item_ids))}/{len(all_item_ids)}')
 
 # Fetch people and cross-media links as relation rows, not optional-property cross-products.
 relation_pattern = '\nUNION\n'.join(
@@ -227,6 +247,7 @@ fields = [
     'genre_qids', 'genres_en',
     'language_qids', 'languages_en',
     'country_qids', 'countries_en', 'runtime_minutes',
+    'imdb_ids', 'tmdb_ids',
     'director_qids', 'directors_en',
     'cast_member_qids', 'cast_members_en',
     'voice_actor_qids', 'voice_actors_en',
@@ -248,6 +269,8 @@ with OUT.open('w', newline='', encoding='utf-8-sig') as file:
             'media_types': '|'.join(sorted(row['media_types'])),
             'release_dates': '|'.join(sorted(row['release_dates'])),
             'runtime_minutes': '|'.join(sorted(row['runtime_minutes'])),
+            'imdb_ids': '|'.join(sorted(row['imdb_ids'])),
+            'tmdb_ids': '|'.join(sorted(row['tmdb_ids'])),
             'source': 'Wikidata',
             'license': 'CC0 structured data; verify media assets separately',
             'snapshot_date': snapshot,

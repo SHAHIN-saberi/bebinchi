@@ -349,6 +349,10 @@ def build_record(row: dict, labels: dict[str, str], review: Review) -> dict | No
     record = {
         "id": row["qid"].strip(),
         "title_en": title,
+        # External IDs are retained solely to build a vetted MovieLens
+        # interaction crosswalk; they are not used as catalogue identifiers.
+        "imdb_ids": split_labels(row.get("imdb_ids")),
+        "tmdb_ids": split_labels(row.get("tmdb_ids")),
         "title_original": title,          # the seed has one label only
         "title_fa": None,                 # no Persian label in this source
         "content_type": content_type,

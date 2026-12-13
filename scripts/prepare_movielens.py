@@ -40,6 +40,69 @@ def project_weight(stars: float) -> float | None:
     return None                      # 4.5 stars -> 5.0 is deliberately neutral
 
 
+def _imdb_key(value: str | None) -> str | None:
+    digits = "".join(char for char in (value or "") if char.isdigit())
+    return f"tt{digits.zfill(7)}" if digits else None
+
+
+def _tmdb_key(value: str | None) -> str | None:
+    digits = "".join(char for char in (value or "") if char.isdigit())
+    return str(int(digits)) if digits else None
+
+
+def build_crosswalk(catalogue_path: Path, links_path: Path) -> tuple[dict[str, str], int]:
+    """Join MovieLens IDs to catalogue IDs only through exact IMDb/TMDb IDs.
+
+    Ambiguous external identifiers or IMDb/TMDb disagreement are rejected,
+    never guessed. `movielens_id` remains supported for hand-authored fixtures.
+    """
+    import json
+
+    catalogue = json.loads(catalogue_path.read_text(encoding="utf-8"))
+    imdb_to_titles: dict[str, set[str]] = {}
+    tmdb_to_titles: dict[str, set[str]] = {}
+    direct: dict[str, set[str]] = {}
+    for record in catalogue:
+        title_id = str(record["id"])
+        for value in record.get("imdb_ids", []) + ([record["imdb_id"]] if record.get("imdb_id") else []):
+            key = _imdb_key(str(value))
+            if key:
+                imdb_to_titles.setdefault(key, set()).add(title_id)
+        for value in record.get("tmdb_ids", []) + ([record["tmdb_id"]] if record.get("tmdb_id") else []):
+            key = _tmdb_key(str(value))
+            if key:
+                tmdb_to_titles.setdefault(key, set()).add(title_id)
+        if record.get("movielens_id"):
+            direct.setdefault(str(record["movielens_id"]), set()).add(title_id)
+
+    crosswalk: dict[str, str] = {}
+    conflicts = 0
+    with links_path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if not {"movieId", "imdbId", "tmdbId"}.issubset(reader.fieldnames or []):
+            raise ValueError("links.csv must contain movieId, imdbId, and tmdbId columns")
+        for row in reader:
+            movie_id = (row.get("movieId") or "").strip()
+            if not movie_id:
+                continue
+            candidates = set(direct.get(movie_id, set()))
+            ambiguous = len(candidates) > 1
+            imdb = _imdb_key(row.get("imdbId"))
+            tmdb = _tmdb_key(row.get("tmdbId"))
+            for index, key in ((imdb_to_titles, imdb), (tmdb_to_titles, tmdb)):
+                if key:
+                    matches = index.get(key, set())
+                    if len(matches) > 1:
+                        ambiguous = True
+                    candidates.update(matches)
+            if ambiguous or len(candidates) != 1:
+                if candidates or ambiguous:
+                    conflicts += 1
+                continue
+            crosswalk[movie_id] = next(iter(candidates))
+    return crosswalk, conflicts
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ratings", type=Path, required=True,
@@ -47,7 +110,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path,
                         default=Path("data/raw/interactions.csv"))
     parser.add_argument("--catalogue", type=Path, default=None,
-                        help="optional catalogue.json providing a movieId crosswalk")
+                        help="catalogue.json containing exact external IDs")
+    parser.add_argument("--links", type=Path, default=None,
+                        help="MovieLens links.csv used with --catalogue to build a safe crosswalk")
     parser.add_argument("--positive-per-user", type=int, default=20,
                         help="cap positive rows per user to limit MovieLens dominance")
     parser.add_argument("--negative-per-user", type=int, default=10,
@@ -58,10 +123,33 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ratings not found: {args.ratings}", file=sys.stderr)
         return 1
 
-    # An optional `movielens_id` property on a catalogue record builds the
-    # crosswalk; without it the movieId is kept as-is and flagged unmapped.
     crosswalk: dict[str, str] = {}
-    if args.catalogue and args.catalogue.is_file():
+    conflicts = 0
+    if args.links is not None:
+        if args.catalogue is None:
+            print("--links requires --catalogue", file=sys.stderr)
+            return 1
+        if not args.catalogue.is_file():
+            print(f"catalogue not found: {args.catalogue}", file=sys.stderr)
+            return 1
+        if not args.links.is_file():
+            print(f"MovieLens links file not found: {args.links}", file=sys.stderr)
+            return 1
+        try:
+            crosswalk, conflicts = build_crosswalk(args.catalogue, args.links)
+        except (ValueError, OSError) as exc:
+            print(f"could not build MovieLens crosswalk: {exc}", file=sys.stderr)
+            return 1
+        if not crosswalk:
+            print(
+                "no catalogue titles matched MovieLens links.csv by exact IMDb/TMDb ID; "
+                "refresh the Wikidata seed and re-import it before training",
+                file=sys.stderr,
+            )
+            return 1
+    elif args.catalogue is not None and args.catalogue.is_file():
+        # Backward-compatible path for fixtures or curated catalogues that
+        # already carry an explicit MovieLens movieId.
         import json
 
         for record in json.loads(args.catalogue.read_text(encoding="utf-8")):
@@ -137,7 +225,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  negatives:       {sum(1 for _, _, w in rows if w < 0)}")
     print(f"  neutral (dropped): {skipped_neutral}")
     if crosswalk:
-        print(f"  unmapped movieIds: {skipped_unmapped}")
+        print(f"  mapped MovieLens titles: {len(crosswalk)}")
+        print(f"  unmapped interactions:  {skipped_unmapped}")
+        if conflicts:
+            print(f"  ambiguous/conflicting links skipped: {conflicts}")
     else:
         print("  no --catalogue crosswalk: title ids are raw MovieLens ids,")
         print("  so train_stage1.py will reject them against the real catalogue.")

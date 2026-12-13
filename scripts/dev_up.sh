@@ -416,23 +416,31 @@ step_train() {
     return 1
   fi
   say "Training the models."
-  local ratings interactions
+  local ratings links catalogue ratings_in links_in catalogue_in
   ratings="$(ask_path 'MovieLens ratings.csv (blank to skip stage-1 data)' \
     "$(default_if_exists "$(find_ratings)")")"
-  if [[ -n "$ratings" && -f "$ratings" ]]; then
-    local inside
-    inside="$(push_in "$ratings" ratings.csv)"
-    in_container python scripts/prepare_movielens.py --ratings "$inside" \
-      --out "$IN_CONTAINER_DATA/data/raw/interactions.csv" || die "Preparation failed."
-    pull_out "$IN_CONTAINER_DATA/data/raw/interactions.csv" "$ROOT/data/raw/interactions.csv"
-  else
+  if [[ -z "$ratings" || ! -f "$ratings" ]]; then
     warn "No ratings.csv, so there is nothing to train on. Skipping the trainers."
     return 0
   fi
-  local catalogue="$ROOT/data/derived/catalogue.json"
+
+  catalogue="$ROOT/data/derived/catalogue.json"
   [[ -f "$catalogue" ]] || die "Run the import step first: there is no catalogue."
+  links="$(dirname "$ratings")/links.csv"
+  if [[ ! -f "$links" ]]; then
+    links="$(ask_path 'MovieLens links.csv (required to match ratings to catalogue titles)' "")"
+  fi
+  [[ -f "$links" ]] || die "links.csv is required. Download a MovieLens dataset from the data menu."
+
+  ratings_in="$(push_in "$ratings" ratings.csv)"
+  links_in="$(push_in "$links" links.csv)"
+  catalogue_in="$(push_in "$catalogue" catalogue.json)"
+  in_container python scripts/prepare_movielens.py \
+    --ratings "$ratings_in" --links "$links_in" --catalogue "$catalogue_in" \
+    --out "$IN_CONTAINER_DATA/data/raw/interactions.csv" || die "Preparation failed."
+  pull_out "$IN_CONTAINER_DATA/data/raw/interactions.csv" "$ROOT/data/raw/interactions.csv"
   in_container python scripts/build_models.py \
-    --catalogue "$IN_CONTAINER_DATA/data/derived/catalogue.json" || die "Build failed."
+    --catalogue "$catalogue_in" || die "Build failed."
   in_container python scripts/train_stage1.py \
     --interactions "$IN_CONTAINER_DATA/data/raw/interactions.csv" || die "Stage 1 failed."
   in_container python scripts/train_stage2.py \

@@ -770,16 +770,26 @@ function Invoke-StepTrain {
         Write-Die 'There is no catalogue to train against. Run the import step first, menu option 2.'
     }
 
+    $linksPath = Join-Path (Split-Path -Parent $ratings) 'links.csv'
+    if (-not (Test-Path -LiteralPath $linksPath)) {
+        $linksPath = Read-PathOrDefault -Prompt 'MovieLens links.csv (required for safe title matching)' -Default ''
+    }
+    if (-not $linksPath -or -not (Test-Path -LiteralPath $linksPath)) {
+        Write-Die 'links.csv is required. Download a MovieLens dataset from the data menu.'
+    }
+
     $ratingsIn = Push-In -Path $ratings -Name 'ratings.csv'
     if (-not $ratingsIn) { return }
-    # The catalogue is re-pushed rather than assumed to still be in the
-    # container: a rebuild or a `down` between steps removes it, and the
-    # trainer would then fail about a file the operator can see on their disk.
+    $linksIn = Push-In -Path $linksPath -Name 'links.csv'
+    if (-not $linksIn) { return }
+    # Re-push the catalogue rather than assuming it is still inside the
+    # container; a rebuild or `down` between steps removes transient copies.
     $catIn = Push-In -Path $cataloguePath -Name 'catalogue.json'
     if (-not $catIn) { return }
 
     $code = Invoke-Compose exec -T $APP_SERVICE python scripts/prepare_movielens.py `
-        --ratings $ratingsIn --out "$IN_CONTAINER_DATA/data/raw/interactions.csv"
+        --ratings $ratingsIn --links $linksIn --catalogue $catIn `
+        --out "$IN_CONTAINER_DATA/data/raw/interactions.csv"
     if ($code -ne 0) { Write-Die 'prepare_movielens.py failed.' }
     Pull-Out "$IN_CONTAINER_DATA/data/raw/interactions.csv" (Join-Path $Root 'data/raw/interactions.csv')
 

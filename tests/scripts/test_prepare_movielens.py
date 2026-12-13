@@ -97,3 +97,56 @@ def test_crosswalk_maps_movie_ids_to_catalogue_qids(tmp_path: Path, converter) -
                            "--catalogue", str(catalogue)]) == 0
     rows = list(csv.DictReader(out.open(encoding="utf-8")))
     assert [row["title_id"] for row in rows] == ["Q100"]
+
+
+def test_movie_links_crosswalk_maps_only_exact_external_ids(tmp_path: Path, converter) -> None:
+    import json
+
+    catalogue = tmp_path / "catalogue.json"
+    catalogue.write_text(json.dumps([
+        {"id": "Q100", "imdb_ids": ["tt0012345"], "tmdb_ids": ["100"]},
+    ]), encoding="utf-8")
+    links = tmp_path / "links.csv"
+    links.write_text(
+        "movieId,imdbId,tmdbId\n10,12345,100\n11,9999999,999\n",
+        encoding="utf-8",
+    )
+    ratings = write_ratings(tmp_path / "ratings.csv", [(1, 10, 5.0), (1, 11, 5.0)])
+    out = tmp_path / "interactions.csv"
+    assert converter.main([
+        "--ratings", str(ratings), "--catalogue", str(catalogue),
+        "--links", str(links), "--out", str(out),
+    ]) == 0
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert [row["title_id"] for row in rows] == ["Q100"]
+
+
+def test_movie_links_reject_disagreement_between_external_ids(tmp_path: Path, converter) -> None:
+    import json
+
+    catalogue = tmp_path / "catalogue.json"
+    catalogue.write_text(json.dumps([
+        {"id": "Q1", "imdb_ids": ["tt0000001"]},
+        {"id": "Q2", "tmdb_ids": ["22"]},
+    ]), encoding="utf-8")
+    links = tmp_path / "links.csv"
+    links.write_text("movieId,imdbId,tmdbId\n10,1,22\n", encoding="utf-8")
+    crosswalk, conflicts = converter.build_crosswalk(catalogue, links)
+    assert crosswalk == {}
+    assert conflicts == 1
+
+
+def test_links_crosswalk_fails_closed_when_no_title_matches(tmp_path: Path, converter) -> None:
+    import json
+
+    catalogue = tmp_path / "catalogue.json"
+    catalogue.write_text(json.dumps([{"id": "Q1", "imdb_ids": ["tt0000001"]}]), encoding="utf-8")
+    links = tmp_path / "links.csv"
+    links.write_text("movieId,imdbId,tmdbId\n10,9999999,\n", encoding="utf-8")
+    ratings = write_ratings(tmp_path / "ratings.csv", [(1, 10, 5.0)])
+    out = tmp_path / "interactions.csv"
+    assert converter.main([
+        "--ratings", str(ratings), "--catalogue", str(catalogue),
+        "--links", str(links), "--out", str(out),
+    ]) == 1
+    assert not out.exists()
