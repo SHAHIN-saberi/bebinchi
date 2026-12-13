@@ -136,6 +136,23 @@ def test_the_docs_explain_the_registry_failure() -> None:
     assert "auth.docker.io" in runbook
     for fix in ("registry-mirrors", "docker save"):
         assert fix in runbook, f"the runbook does not mention {fix!r}"
+def test_the_neo4j_config_removes_existing_managed_keys_before_appending() -> None:
+    dockerfile = (SCRIPT.parents[1] / "infra" / "compose" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    cleanup = dockerfile.index("sed -i -E '")
+    append = dockerfile.index("&& printf '%s\\n'", cleanup)
+    assert cleanup < append
+    managed_keys = dockerfile[cleanup:append]
+    for key in (
+        "https\\.enabled",
+        "http\\.enabled",
+        "directories\\.",
+        "db\\.memory\\.transaction\\.max",
+    ):
+        assert key in managed_keys, f"the existing {key} setting is not removed"
+
+
 def test_the_dockerfile_has_no_heredocs() -> None:
     """A heredoc is why the frontend directive existed, and it needs one again.
 
