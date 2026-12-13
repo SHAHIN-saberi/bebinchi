@@ -109,9 +109,45 @@ function Write-Say([string]$Message = '') {
     if ($Message) { Write-Host $Message } else { Write-Host '' }
 }
 
+function Write-LogLines {
+    param([Parameter(Mandatory)][string[]]$Lines)
+
+    # setup-log.txt can be touched by overlapping wizard launches, an editor,
+    # or a sync/AV scanner. Use shared append access, retry short transient
+    # locks, and never let logging prevent setup or hide the real error.
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $stream = $null
+        $writer = $null
+        try {
+            $stream = [IO.File]::Open(
+                $LOG_FILE,
+                [IO.FileMode]::Append,
+                [IO.FileAccess]::Write,
+                [IO.FileShare]::ReadWrite
+            )
+            $writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($false))
+            $writer.AutoFlush = $true
+            foreach ($line in $Lines) { $writer.WriteLine($line) }
+            return
+        }
+        catch {
+            if ($attempt -eq 4) {
+                Write-Host "Could not write setup-log.txt after retries; continuing without log output. $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+            else {
+                Start-Sleep -Milliseconds (100 * ($attempt + 1))
+            }
+        }
+        finally {
+            if ($writer) { try { $writer.Dispose() } catch { } }
+            elseif ($stream) { try { $stream.Dispose() } catch { } }
+        }
+    }
+}
+
 function Write-Warn([string]$Message) {
     Write-Host $Message -ForegroundColor Yellow
-    $null = Add-Content -LiteralPath $LOG_FILE -Value "[warning] $Message" -Encoding UTF8
+    Write-LogLines -Lines @("[warning] $Message")
 }
 
 function Complete-Wizard([int]$Code) {
@@ -132,7 +168,7 @@ function Complete-Wizard([int]$Code) {
 
 function Write-Die([string]$Message) {
     Write-Host $Message -ForegroundColor Red
-    $null = Add-Content -LiteralPath $LOG_FILE -Value "[error] $Message" -Encoding UTF8
+    Write-LogLines -Lines @("[error] $Message")
     # Same reasoning as Complete-Wizard: a failure must not close the window
     # the operator is reading it in.
     Complete-Wizard 1
@@ -140,7 +176,7 @@ function Write-Die([string]$Message) {
 
 function Initialize-Log {
     $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    $null = Add-Content -LiteralPath $LOG_FILE -Encoding UTF8 -Value @(
+    Write-LogLines -Lines @(
         ''
         '========================================'
         "Started $stamp"
@@ -186,24 +222,45 @@ function Invoke-Native {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $writer = $null
+    $logStream = $null
     try {
         # Compose builds can be silent for minutes while a large dependency is
         # downloading or compiling. Buffering the whole native process here
         # made the terminal look hung; operators understandably pressed Ctrl+C
         # and killed a healthy build. Stream every line to the terminal and log
         # as soon as it arrives instead.
-        $encoding = New-Object Text.UTF8Encoding $false
-        $writer = New-Object IO.StreamWriter($LOG_FILE, $true, $encoding)
-        $writer.AutoFlush = $true
+        try {
+            $logStream = [IO.File]::Open(
+                $LOG_FILE,
+                [IO.FileMode]::Append,
+                [IO.FileAccess]::Write,
+                [IO.FileShare]::ReadWrite
+            )
+            $writer = [IO.StreamWriter]::new($logStream, [Text.UTF8Encoding]::new($false))
+            $writer.AutoFlush = $true
+        }
+        catch {
+            if ($logStream) { $logStream.Dispose(); $logStream = $null }
+            Write-Host "Could not append native output to setup-log.txt; continuing without log output. $($_.Exception.Message)" -ForegroundColor Yellow
+        }
         & $FilePath @Arguments 2>&1 | ForEach-Object {
             $line = [string]$_
             Write-Host $line
-            $writer.WriteLine($line)
+            if ($writer) {
+                try { $writer.WriteLine($line) }
+                catch {
+                    try { $writer.Dispose() } catch { }
+                    $writer = $null
+                    $logStream = $null
+                    Write-Host 'Could not append to setup-log.txt; continuing without log output.' -ForegroundColor Yellow
+                }
+            }
         }
         $code = [int]$LASTEXITCODE
     }
     finally {
-        if ($writer) { $writer.Dispose() }
+        if ($writer) { try { $writer.Dispose() } catch { } }
+        elseif ($logStream) { try { $logStream.Dispose() } catch { } }
         $ErrorActionPreference = $previousPreference
     }
     return $code

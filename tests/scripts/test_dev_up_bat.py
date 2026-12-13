@@ -663,6 +663,14 @@ def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> N
         assert needle in sh, f"the shell data menu is missing {needle!r}"
 
 
+def test_windows_log_lock_is_nonfatal_and_shared_append_is_used(ps1: str) -> None:
+    logger = ps1[ps1.index("function Write-LogLines"):ps1.index("function Write-Warn")]
+    assert "[IO.FileShare]::ReadWrite" in logger
+    assert "continuing without log output" in logger
+    assert "Start-Sleep -Milliseconds" in logger
+    assert "Add-Content" not in ps1
+
+
 def test_interactive_windows_data_steps_guard_against_a_stopped_app(ps1: str) -> None:
     menu = ps1[ps1.index("function Invoke-RunMenu"):ps1.index("# Stages")]
     assert "'2' { if (Assert-DataContainer) { Invoke-StepWikidata } }" in menu
