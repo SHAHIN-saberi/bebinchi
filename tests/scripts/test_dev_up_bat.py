@@ -666,6 +666,7 @@ def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> N
 def test_windows_log_lock_is_nonfatal_and_shared_append_is_used(ps1: str) -> None:
     logger = ps1[ps1.index("function Write-LogLines"):ps1.index("function Write-Warn")]
     assert "[IO.FileShare]::ReadWrite" in logger
+    assert "[AllowEmptyString()]" in logger
     assert "continuing without log output" in logger
     assert "Start-Sleep -Milliseconds" in logger
     assert "Add-Content" not in ps1

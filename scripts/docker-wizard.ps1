@@ -110,7 +110,7 @@ function Write-Say([string]$Message = '') {
 }
 
 function Write-LogLines {
-    param([Parameter(Mandatory)][string[]]$Lines)
+    param([Parameter(Mandatory)][AllowEmptyString()][string[]]$Lines)
 
     # setup-log.txt can be touched by overlapping wizard launches, an editor,
     # or a sync/AV scanner. Use shared append access, retry short transient
