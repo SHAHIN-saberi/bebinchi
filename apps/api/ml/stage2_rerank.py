@@ -17,9 +17,10 @@ produce identical lists, which the reproducibility requirement depends on.
 from __future__ import annotations
 
 import math
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
-from .inference import Candidate
+if TYPE_CHECKING:
+    from .inference import Candidate
 
 
 def _min_max(values: list[float]) -> list[float]:
