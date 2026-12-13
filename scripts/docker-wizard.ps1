@@ -832,11 +832,12 @@ function Invoke-RunMenu {
 
     switch ($choice) {
         '1' { Invoke-StepDownload }
-        '2' { Invoke-StepWikidata }
-        '3' { Invoke-StepImport }
-        '4' { Invoke-StepLoad }
-        '5' { Invoke-StepTrain }
+        '2' { if (Assert-DataContainer) { Invoke-StepWikidata } }
+        '3' { if (Assert-DataContainer) { Invoke-StepImport } }
+        '4' { if (Assert-DataContainer) { Invoke-StepLoad } }
+        '5' { if (Assert-DataContainer) { Invoke-StepTrain } }
         '6' {
+            if (-not (Assert-DataContainer)) { return }
             try {
                 # Download first: "all of it" without ratings skips the
                 # trainers with a warning, and the operator then has to run
@@ -954,6 +955,13 @@ function Test-ContainerRunning {
     # needs no parsing of `ps` output or container-name formats.
     $code = Invoke-Compose exec -T $APP_SERVICE true
     return ($code -eq 0)
+}
+
+function Assert-DataContainer {
+    if (Test-ContainerRunning) { return $true }
+    Write-Warn 'The app container is stopped, so this data step cannot run.'
+    Write-Say 'Return to the first menu and choose 2) Start only, then reopen the Data menu.'
+    return $false
 }
 
 function Invoke-StageData {

@@ -662,6 +662,15 @@ def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> N
         assert needle in sh, f"the shell data menu is missing {needle!r}"
 
 
+def test_interactive_windows_data_steps_guard_against_a_stopped_app(ps1: str) -> None:
+    menu = ps1[ps1.index("function Invoke-RunMenu"):ps1.index("# Stages")]
+    assert "'2' { if (Assert-DataContainer) { Invoke-StepWikidata } }" in menu
+    assert "if (-not (Assert-DataContainer)) { return }" in menu
+    guard = ps1[ps1.index("function Assert-DataContainer"):ps1.index("function Invoke-StageData")]
+    assert "Start only" in guard
+    assert "return $false" in guard
+
+
 def test_the_data_menu_offers_a_download_first(ps1: str) -> None:
     """The ratings have to be obtainable from the wizard, not from a browser."""
     body = ps1[ps1.index("function Invoke-StepDownload"):ps1.index("function Find-Ratings")]
