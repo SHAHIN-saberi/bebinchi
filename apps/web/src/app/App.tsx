@@ -18,27 +18,25 @@ function Shell(): React.ReactElement {
   const { profile, loading, signOut } = useAuth();
 
   return (
-    <div className="mx-auto max-w-3xl px-4">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-border)] py-3">
-        <button
-          type="button"
-          onClick={() => navigate("/")}
-          className="text-xl font-bold"
-        >
-          ببین‌چی
+    <div className="app-shell">
+      <header className="site-header">
+        <button type="button" onClick={() => navigate("/")} className="brand" aria-label="ببین‌چی، صفحهٔ اصلی">
+          <span className="brand-mark" aria-hidden="true">ب</span>
+          <span className="brand-copy">
+            <strong>ببین‌چی</strong>
+            <small>قصهٔ بعدی‌ات اینجاست</small>
+          </span>
         </button>
 
-        <nav aria-label="ناوبری اصلی">
-          <ul className="flex flex-wrap gap-1">
+        <nav aria-label="ناوبری اصلی" className="main-nav">
+          <ul>
             {NAV.map((item) => (
               <li key={item.path}>
                 <button
                   type="button"
                   onClick={() => navigate(item.path)}
-                  aria-current={
-                    route.name === item.path.slice(1) ? "page" : undefined
-                  }
-                  className="min-h-11 rounded-lg px-3 py-2 text-sm"
+                  aria-current={route.name === item.path.slice(1) ? "page" : undefined}
+                  className="nav-link"
                 >
                   {item.label}
                 </button>
@@ -46,11 +44,7 @@ function Shell(): React.ReactElement {
             ))}
             {profile !== null && profile.role !== "user" ? (
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate("/management")}
-                  className="min-h-11 rounded-lg px-3 py-2 text-sm"
-                >
+                <button type="button" onClick={() => navigate("/management")} className="nav-link">
                   مدیریت
                 </button>
               </li>
@@ -58,18 +52,16 @@ function Shell(): React.ReactElement {
           </ul>
         </nav>
 
-        <div className="flex items-center gap-2 text-sm">
+        <div className="account-actions">
           {loading ? null : profile === null ? (
-            <button type="button" onClick={() => navigate("/login")} className="min-h-11 rounded-lg border border-[var(--color-border)] px-3">
-              ورود
+            <button type="button" onClick={() => navigate("/login")} className="button button--quiet">
+              ورود / ثبت‌نام
             </button>
           ) : (
             <button
               type="button"
-              onClick={() => {
-                void signOut().then(() => navigate("/"));
-              }}
-              className="min-h-11 rounded-lg border border-[var(--color-border)] px-3"
+              onClick={() => { void signOut().then(() => navigate("/")); }}
+              className="button button--quiet"
             >
               خروج
             </button>
@@ -77,7 +69,7 @@ function Shell(): React.ReactElement {
         </div>
       </header>
 
-      <main id="main">
+      <main id="main" className="page-content">
         {route.name === "landing" ? <LandingRedirect navigate={navigate} /> : null}
         {route.name === "login" ? <LoginPage /> : null}
         {route.name === "register" ? <RegisterPage /> : null}
@@ -88,8 +80,10 @@ function Shell(): React.ReactElement {
         {route.name === "notFound" ? <NotFound /> : null}
       </main>
 
-      <footer className="border-t border-[var(--color-border)] py-6 text-center text-sm text-[var(--color-ink-muted)]">
-        ببین‌چی — پروژه‌ی دانشجویی، نسخه‌ی محلی
+      <footer className="site-footer">
+        <span>ببین‌چی</span>
+        <span>برای پیدا کردن قصه‌ای که به حال‌وهوایت می‌خورد</span>
+        <span>نسخهٔ محلی</span>
       </footer>
     </div>
   );

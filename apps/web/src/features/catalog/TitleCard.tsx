@@ -20,43 +20,36 @@ export function TitleCard({ title, onOpen }: Props): React.ReactElement {
   const display = title.title_fa ?? title.title_original;
 
   return (
-    <article className="flex h-full w-full flex-col gap-3 rounded-xl border border-[var(--color-border)] p-3 text-start hover:bg-[var(--color-surface-alt)]">
-      <div className="flex items-start gap-3">
-        <div
-          aria-hidden="true"
-          className="grid size-16 shrink-0 place-items-center rounded-lg bg-[var(--color-surface-alt)] text-2xl font-bold text-[var(--color-ink-muted)]"
-        >
-          {monogram(display)}
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <h3 className="truncate font-bold">{display}</h3>
-          <p className="text-sm text-[var(--color-ink-muted)]" dir="auto">
-            {title.title_original}
-            {title.release_year === null ? "" : ` · ${toPersianDigits(title.release_year)}`}
-          </p>
-        </div>
-
-        <AgeBadge band={title.age_band} isFallback={title.age_rating_is_fallback} />
+    <article className="title-card">
+      <div className="title-card__poster" aria-hidden="true">
+        <span className="poster-orbit" />
+        <span className="poster-monogram">{monogram(display)}</span>
+        <span className="poster-wordmark">ببین‌چی</span>
       </div>
+      <div className="title-card__body">
+        <div className="title-card__heading">
+          <div className="min-w-0">
+            <h3 className="title-card__title">{display}</h3>
+            <p className="title-card__meta" dir="auto">
+              {title.title_original}
+              {title.release_year === null ? "" : ` · ${toPersianDigits(title.release_year)}`}
+            </p>
+          </div>
+          <AgeBadge band={title.age_band} isFallback={title.age_rating_is_fallback} />
+        </div>
 
-      {title.genres.length === 0 ? null : (
-        <ul className="flex flex-wrap gap-1" aria-label="ژانرها">
-          {title.genres.slice(0, 4).map((genre) => (
-            <li key={genre.key}>
-              <GenreChip label={genre.label_fa} />
-            </li>
-          ))}
-        </ul>
-      )}
+        {title.genres.length === 0 ? null : (
+          <ul className="title-card__genres" aria-label="ژانرها">
+            {title.genres.slice(0, 4).map((genre) => (
+              <li key={genre.key}><GenreChip label={genre.label_fa} /></li>
+            ))}
+          </ul>
+        )}
 
-      <button
-        type="button"
-        onClick={() => onOpen(title)}
-        className="mt-auto min-h-11 rounded-lg border border-[var(--color-border)] px-3 py-2 text-sm font-medium"
-      >
-        دیدن جزئیات
-      </button>
+        <button type="button" onClick={() => onOpen(title)} className="title-card__action">
+          دیدن جزئیات <span aria-hidden="true">←</span>
+        </button>
+      </div>
     </article>
   );
 }
