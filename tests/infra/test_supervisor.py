@@ -65,6 +65,17 @@ def test_redaction_is_a_noop_without_a_secret(supervisor) -> None:
     assert supervisor._redact("plain line", "") == "plain line"
 
 
+def test_django_command_uses_project_settings_entrypoint(supervisor) -> None:
+    command = supervisor.django_command(8123)
+    assert command == [
+        supervisor.python_bin(),
+        "apps/api/manage.py",
+        "runserver",
+        "0.0.0.0:8123",
+        "--noreload",
+    ]
+
+
 def test_whitenoise_is_forced_on_for_children(supervisor, monkeypatch) -> None:
     monkeypatch.delenv("BBCHI_WHITENOISE", raising=False)
     assert supervisor.child_env()["BBCHI_WHITENOISE"] == "1"
