@@ -284,8 +284,9 @@ def test_braces_balance(ps1: str) -> None:
 def test_compose_output_never_leaks_into_an_exit_code(ps1: str) -> None:
     text = PS1.read_text(encoding="utf-8")
     body = text[text.index("function Invoke-Native"):text.index("function Invoke-Compose")]
-    assert "$null = $captured | Out-Host" in body
-    assert "$null = Add-Content" in body
+    assert "Write-Host $line" in body
+    assert "$writer.WriteLine($line)" in body
+    assert "$writer.AutoFlush = $true" in body
     assert "return $code" in body
 
 
@@ -463,8 +464,18 @@ def test_the_native_runner_takes_its_arguments_positionally(ps1: str) -> None:
 def test_the_native_runner_flattens_stderr_to_strings(ps1: str) -> None:
     """An ErrorRecord that escaped the child scope would still be an error."""
     body = ps1[ps1.index("function Invoke-Native"):ps1.index("function Invoke-Compose")]
-    assert "$raw | ForEach-Object { [string]$_ }" in body
-    assert "$captured = @(" in body, "Out-String on a single string loses the log entry"
+    assert "& $FilePath @Arguments 2>&1 | ForEach-Object {" in body
+    assert "$line = [string]$_" in body
+    assert "Write-Host $line" in body
+    assert "$writer.WriteLine($line)" in body
+    assert "$writer.AutoFlush = $true" in body
+    assert "$raw" not in body and "$captured" not in body
+
+
+def test_rebuild_tells_the_operator_output_is_live(ps1: str) -> None:
+    body = ps1[ps1.index("function Invoke-StageRebuild"):ps1.index("function Invoke-StageStatus")]
+    assert "Build output will stream below" in body
+    assert "Please do not interrupt it" in body
 
 
 def test_every_silenced_compose_call_uses_null_assignment(ps1: str) -> None:
