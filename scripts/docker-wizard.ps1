@@ -185,21 +185,26 @@ function Invoke-Native {
     )
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    $writer = $null
     try {
-        $raw = & $FilePath @Arguments 2>&1
+        # Compose builds can be silent for minutes while a large dependency is
+        # downloading or compiling. Buffering the whole native process here
+        # made the terminal look hung; operators understandably pressed Ctrl+C
+        # and killed a healthy build. Stream every line to the terminal and log
+        # as soon as it arrives instead.
+        $encoding = New-Object Text.UTF8Encoding $false
+        $writer = New-Object IO.StreamWriter($LOG_FILE, $true, $encoding)
+        $writer.AutoFlush = $true
+        & $FilePath @Arguments 2>&1 | ForEach-Object {
+            $line = [string]$_
+            Write-Host $line
+            $writer.WriteLine($line)
+        }
         $code = [int]$LASTEXITCODE
     }
     finally {
+        if ($writer) { $writer.Dispose() }
         $ErrorActionPreference = $previousPreference
-    }
-    $captured = @($raw | ForEach-Object { [string]$_ })
-    # `$null =` on every command that would otherwise emit to the pipeline.
-    # A PowerShell function returns *everything* that reaches the pipeline,
-    # not just the expression after `return`, so an unassigned Add-Content
-    # would prepend a stray value to the exit code every caller compares to 0.
-    $null = $captured | Out-Host
-    if ($captured.Count -gt 0) {
-        $null = Add-Content -LiteralPath $LOG_FILE -Value (($captured | Out-String).TrimEnd()) -Encoding UTF8
     }
     return $code
 }
@@ -914,6 +919,7 @@ function Invoke-StageStart {
 function Invoke-StageRebuild {
     Write-Say 'Rebuilding. Layer cache is kept, so unchanged steps are not repeated.'
     Write-Say 'The first build downloads images; later ones only fetch what changed.'
+    Write-Say 'Build output will stream below; the first build can take several minutes. Please do not interrupt it.'
     $code = Invoke-Compose up -d --build
     if ($code -ne 0) {
         # Print the guidance *before* exiting; `Write-Die` calls `exit`, so a
