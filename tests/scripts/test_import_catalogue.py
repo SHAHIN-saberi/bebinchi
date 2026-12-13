@@ -216,6 +216,20 @@ def test_end_to_end_writes_sorted_json_and_review(tmp_path: Path, importer) -> N
     assert {row["value"] for row in rows} == {"nope", "podcast"}
 
 
+def test_empty_review_is_still_written_for_wizard_copyback(tmp_path: Path, importer) -> None:
+    seed = write_seed(tmp_path / "seed.csv", [
+        {"qid": "Q10", "title_en": "A", "media_types": "film"},
+    ])
+    out = tmp_path / "catalogue.json"
+    review = tmp_path / "review"
+    assert importer.main(["--seed", str(seed), "--out", str(out),
+                          "--review-dir", str(review)]) == 0
+    with (review / "catalogue_unmapped.csv").open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        assert reader.fieldnames == ["kind", "value", "titles"]
+        assert list(reader) == []
+
+
 def test_a_dropped_label_does_not_shift_the_next_genre(importer) -> None:
     """The collector omits empty labels, so index-matching the two cells lies.
 

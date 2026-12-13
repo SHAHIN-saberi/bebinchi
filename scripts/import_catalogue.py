@@ -421,13 +421,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     rows = review.rows()
-    if rows:
-        args.review_dir.mkdir(parents=True, exist_ok=True)
-        target = args.review_dir / "catalogue_unmapped.csv"
-        with target.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=["kind", "value", "titles"])
-            writer.writeheader()
-            writer.writerows(rows)
+    # Always materialize the review artifact, even when it contains only its
+    # header. The wizards copy this directory back after import, so an empty
+    # review must still have a real source path in the container.
+    args.review_dir.mkdir(parents=True, exist_ok=True)
+    target = args.review_dir / "catalogue_unmapped.csv"
+    with target.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["kind", "value", "titles"])
+        writer.writeheader()
+        writer.writerows(rows)
 
     print(f"wrote {args.out}")
     print(f"  titles:        {len(records)}")

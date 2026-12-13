@@ -663,6 +663,14 @@ def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> N
         assert needle in sh, f"the shell data menu is missing {needle!r}"
 
 
+def test_both_wizards_route_review_output_to_the_pullable_data_root(ps1: str) -> None:
+    sh = (SCRIPTS / "dev_up.sh").read_text(encoding="utf-8")
+    ps_import = ps1[ps1.index("function Invoke-StepImport"):ps1.index("function Invoke-StepLoad")]
+    sh_import = sh[sh.index("step_import() {"):sh.index("step_load() {")]
+    assert "--review-dir \"$IN_CONTAINER_DATA/data/review\"" in ps_import
+    assert "--review-dir \"$IN_CONTAINER_DATA/data/review\"" in sh_import
+
+
 def test_windows_push_in_uses_python_for_container_directory_creation(ps1: str) -> None:
     push = ps1[ps1.index("function Push-In"):ps1.index("function Pull-Out")]
     assert "Path('/var/lib/bbchi/incoming').mkdir(parents=True, exist_ok=True)" in push

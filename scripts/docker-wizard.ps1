@@ -754,7 +754,9 @@ function Invoke-StepImport {
     }
 
     $code = Invoke-Compose exec -T $APP_SERVICE python scripts/import_catalogue.py `
-        --seed $seedIn @labelsArgs --out "$IN_CONTAINER_DATA/data/derived/catalogue.json"
+        --seed $seedIn @labelsArgs `
+        --out "$IN_CONTAINER_DATA/data/derived/catalogue.json" `
+        --review-dir "$IN_CONTAINER_DATA/data/review"
     if ($code -ne 0) { Write-Die 'Import failed.' }
 
     if (-not (Pull-Out "$IN_CONTAINER_DATA/data/derived" (Join-Path $Root 'data/derived'))) {

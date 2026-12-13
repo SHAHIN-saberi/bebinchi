@@ -431,7 +431,8 @@ step_import() {
   fi
   in_container python scripts/import_catalogue.py \
     --seed "$seed_in" "${labels_in[@]}" \
-    --out "$IN_CONTAINER_DATA/data/derived/catalogue.json" || die "Import failed."
+    --out "$IN_CONTAINER_DATA/data/derived/catalogue.json" \
+    --review-dir "$IN_CONTAINER_DATA/data/review" || die "Import failed."
   pull_out "$IN_CONTAINER_DATA/data/derived" "$ROOT/data/derived" \
     || die "Could not copy catalogue.json back to the repository."
   pull_out "$IN_CONTAINER_DATA/data/review" "$ROOT/data/review" \
