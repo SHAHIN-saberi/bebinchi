@@ -170,7 +170,11 @@ RUN rm -f /opt/neo4j/data /opt/neo4j/logs \
 # `server.memory.transaction.max` does not exist in 5.26 — the setting is
 # `db.memory.transaction.max` — and 5.26 validates unknown keys strictly, so
 # the wrong name would stop the database from starting.
-RUN printf '%s\n' \
+# The upstream Neo4j image may ship active defaults for settings we need to
+# override. Neo4j 5.26 rejects duplicate active keys instead of applying the
+# last value, so remove our managed keys before writing the hardened config.
+RUN sed -i -E '/^[[:space:]]*(server\.(default_listen_address|bolt\.(enabled|listen_address)|http\.enabled|https\.enabled|memory\.heap\.(initial_size|max_size)|memory\.pagecache\.size|directories\.(data|logs|run))|db\.memory\.transaction\.max|dbms\.logs\.http\.enabled)[[:space:]]*=/d' /opt/neo4j/conf/neo4j.conf \
+ && printf '%s\n' \
       'server.default_listen_address=127.0.0.1' \
       'server.bolt.enabled=true' \
       'server.bolt.listen_address=127.0.0.1:7687' \
