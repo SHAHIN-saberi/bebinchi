@@ -643,6 +643,8 @@ def test_the_data_menu_offers_a_download_first(ps1: str) -> None:
     # slower and would leave the file only inside the container.
     assert "exec" not in body
     assert "python " in body
+    assert "Trusted CA bundle PEM path" in body
+    assert "--ca-bundle" in body
 
 
 def test_the_download_offers_both_datasets_and_a_way_out(ps1: str) -> None:
@@ -657,7 +659,7 @@ def test_the_download_offers_both_datasets_and_a_way_out(ps1: str) -> None:
 def test_the_shell_wizard_downloads_the_same_two_datasets() -> None:
     sh = (SCRIPTS / "dev_up.sh").read_text(encoding="utf-8")
     body = sh[sh.index("step_download() {"):sh.index("find_ratings() {")]
-    for needle in ("ml-latest-small", "ml-25m", "fetch_data.py", "Cancel"):
+    for needle in ("ml-latest-small", "ml-25m", "fetch_data.py", "Cancel", "Trusted CA bundle PEM path", "--ca-bundle"):
         assert needle in body, f"the shell download step is missing {needle!r}"
 
 
@@ -704,6 +706,16 @@ def test_the_env_file_is_never_overwritten(ps1: str) -> None:
     body = ps1[ps1.index("function Resolve-PrepareBuild"):ps1.index("function Invoke-StageStart")]
     assert "Test-Path -LiteralPath $ENV_FILE" in body
     assert "not overwritten" in body
+
+
+def test_existing_env_secrets_are_validated_before_compose(ps1: str) -> None:
+    body = ps1[ps1.index("function Assert-RequiredEnv"):ps1.index("function Resolve-PrepareBuild")]
+    assert "BBCHI_SECRET_KEY" in body
+    assert "BBCHI_NEO4J_PASSWORD" in body
+    assert ".Length -lt 8" in body
+    assert "Do not paste secrets into chat or logs" in body
+    start = ps1[ps1.index("function Invoke-StageStart"):ps1.index("function Invoke-StageStatus")]
+    assert start.index("Assert-RequiredEnv") < start.index("Invoke-Compose up")
 
 
 def test_a_rerun_keeps_the_administrator(ps1: str) -> None:

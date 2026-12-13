@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import ssl
 import sys
 import tempfile
 import urllib.error
@@ -83,7 +84,7 @@ def downloaded_size(path: Path) -> int:
     return path.stat().st_size if path.exists() else 0
 
 
-def download(url: str, target: Path) -> None:
+def download(url: str, target: Path, ssl_context: ssl.SSLContext | None = None) -> None:
     """Fetch `url` to `target`, resuming a partial `.part` file.
 
     The server is asked for the byte range after what is already on disk.
@@ -102,7 +103,12 @@ def download(url: str, target: Path) -> None:
 
     request = urllib.request.Request(url, headers=headers)
     try:
-        response = urllib.request.urlopen(request, timeout=60)
+        # Keep urllib's normal system trust store unless an operator explicitly
+        # supplies the CA certificate used by a TLS-inspecting proxy.
+        if ssl_context is None:
+            response = urllib.request.urlopen(request, timeout=60)
+        else:
+            response = urllib.request.urlopen(request, timeout=60, context=ssl_context)
     except urllib.error.HTTPError as exc:
         if exc.code == 416 and start:
             # "Range Not Satisfiable": the part file is already the whole
@@ -192,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="destination directory, default data/raw/<name>")
     parser.add_argument("--keep-archive", action="store_true",
                         help="keep the .zip next to the extracted CSV files")
+    parser.add_argument("--ca-bundle", metavar="FILE",
+                        help="trusted CA PEM bundle for a TLS-inspecting proxy")
     parser.add_argument("--check", action="store_true",
                         help="report what is already on disk and exit")
     args = parser.parse_args(argv)
@@ -238,10 +246,21 @@ def main(argv: list[str] | None = None) -> int:
     archive = dest / f"{args.set}.zip"
     say(f"Downloading {args.set} (~{spec['approx_mb']} MB) from {spec['url']}")
     try:
-        download(spec["url"], archive)
-    except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError) as exc:
+        # create_default_context uses Python's normal system roots, including
+        # SSL_CERT_FILE when configured. The explicit flag adds a CA bundle
+        # without ever disabling hostname or certificate verification.
+        ssl_context = ssl.create_default_context(cafile=args.ca_bundle) if args.ca_bundle else None
+        download(spec["url"], archive, ssl_context=ssl_context)
+    except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError, OSError) as exc:
         say("")
         say(f"Download failed: {exc}")
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, ssl.SSLCertVerificationError) or isinstance(exc, ssl.SSLCertVerificationError):
+            say("The server certificate is not trusted by this Python installation.")
+            say("If you are behind a TLS-inspecting proxy, ask your administrator for its trusted root CA in PEM format, then run:")
+            say(f'  python "{Path(__file__).resolve()}" --set {args.set} --ca-bundle "C:\\path\\to\\proxy-root.pem"')
+            say("Alternatively, install that root CA in Windows Trusted Root Certification Authorities or set SSL_CERT_FILE to the PEM bundle.")
+            say("Do not disable TLS certificate verification.")
         say("Run the same command again; it resumes from where it stopped.")
         return 1
 

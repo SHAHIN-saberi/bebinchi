@@ -710,13 +710,20 @@ function Invoke-StepDownload {
         default { Write-Say 'Nothing downloaded.'; return }
     }
 
+    $caBundle = Read-Host 'Trusted CA bundle PEM path (Enter if not needed)'
     Write-Say "Downloading $set. A dropped connection resumes where it stopped."
     $script = Join-Path $ScriptDir 'fetch_data.py'
-    & python $script --set $set
+    $downloadArgs = @('--set', $set)
+    if ($caBundle) { $downloadArgs += @('--ca-bundle', $caBundle) }
+    & python $script @downloadArgs
     if ($LASTEXITCODE -ne 0) {
         Write-Warn 'The download did not finish.'
         Write-Say "Run this step again and it continues from the byte it reached:"
-        Write-Say "  python `"$script`" --set $set"
+        $retry = "python `"$script`" --set $set"
+        if ($caBundle) { $retry += " --ca-bundle `"$caBundle`"" }
+        Write-Say "  $retry"
+        Write-Say 'If the error says CERTIFICATE_VERIFY_FAILED, use your trusted proxy CA bundle or install its root CA in Windows.'
+        Write-Say 'You can also set SSL_CERT_FILE before starting the wizard; do not disable TLS verification.'
         return
     }
     Write-Say ''
@@ -846,22 +853,58 @@ function Invoke-RunMenu {
 # Stages
 # ---------------------------------------------------------------------------
 
+function Get-EnvValue {
+    param([Parameter(Mandatory)][string]$Name)
+    $value = ''
+    foreach ($line in [IO.File]::ReadAllLines($ENV_FILE)) {
+        if ($line -match "^\s*$([regex]::Escape($Name))\s*=(.*)$") {
+            $value = $Matches[1].Trim().Trim('"').Trim("'")
+        }
+    }
+    return $value
+}
+
+function Assert-RequiredEnv {
+    if (-not (Test-Path -LiteralPath $ENV_FILE)) {
+        Write-Say 'No .env file exists. Run Full setup (option 1) first to create it.'
+        Write-Die 'The existing image cannot start without .env.'
+    }
+
+    $missing = @()
+    if (-not (Get-EnvValue -Name 'BBCHI_SECRET_KEY')) {
+        $missing += 'BBCHI_SECRET_KEY'
+    }
+    $graphPassword = Get-EnvValue -Name 'BBCHI_NEO4J_PASSWORD'
+    if ($graphPassword.Length -lt 8) {
+        $missing += 'BBCHI_NEO4J_PASSWORD (at least 8 characters)'
+    }
+    if ($missing.Count -gt 0) {
+        Write-Say "The existing .env is missing required values: $($missing -join ', ')"
+        Write-Say "Edit $ENV_FILE and fill them in; the wizard will not replace your existing .env."
+        Write-Say 'Use a unique Neo4j password of at least 8 characters. Do not paste secrets into chat or logs.'
+        Write-Die 'Required .env settings are incomplete; no container was started.'
+    }
+}
+
 function Resolve-PrepareBuild {
     # The env file and the mirror probe are only needed by a path that builds
     # or starts something. `Status` and `Quit` must not leave a new `.env`
     # behind or spend twelve seconds probing a registry they will not use.
-    Resolve-BaseImages
     if (Test-Path -LiteralPath $ENV_FILE) {
         Write-Say 'Using the existing .env, not overwritten.'
     }
     else {
         Write-EnvFile
     }
+    Assert-RequiredEnv
+    Resolve-BaseImages
 }
 
 function Invoke-StageStart {
     # No build, and no registry probe: both exist to get images, and an image
-    # that is already built needs neither.
+    # that is already built needs neither. Still validate the required settings
+    # before Compose starts a container that can only enter a restart loop.
+    Assert-RequiredEnv
     Write-Say 'Starting the existing image without rebuilding.'
     $code = Invoke-Compose up -d
     if ($code -ne 0) { Write-Die 'docker compose failed. The container did not start.' }

@@ -29,7 +29,9 @@ credential staging natively. WSL users should follow the POSIX path.
 The script does five things, in order:
 
 1. creates `.env` with a random `BBCHI_SECRET_KEY` and `BBCHI_NEO4J_PASSWORD`
-   (mode 600, never printed, never committed) from `.env.example`;
+   (mode 600, never printed, never committed) from `.env.example`; an existing
+   file is preserved and checked for both non-empty values (Neo4j password: at
+   least 8 characters) before Compose runs;
 2. `docker compose -f infra/compose/compose.yaml up -d --build`;
 3. polls `http://127.0.0.1:${APP_PORT}/health/ready` for up to 180 s;
 4. on timeout, prints the last 40 container log lines and stops with an error;
@@ -145,7 +147,29 @@ The download runs **on the host**, not in the container, and writes to
 `data/raw/ml-25m/` or `data/raw/ml-latest-small/`. It is resumable: a dropped
 connection leaves a `.part` file, and running the step again continues from the
 byte it reached instead of starting the 250 MB over. An archive that is already
-unpacked is not downloaded again.
+unpacked is not downloaded again. The wizard also asks for an optional trusted
+CA PEM path; leave it blank on a normal connection, or provide the administrator-issued
+CA bundle if a TLS-inspecting proxy causes `CERTIFICATE_VERIFY_FAILED`.
+
+#### If MovieLens download reports `CERTIFICATE_VERIFY_FAILED`
+
+This is a host-side HTTPS trust problem, not a Docker daemon problem. A VPN,
+security product, or corporate proxy may replace the site's TLS certificate
+with one signed by its own root CA, or the Python installation may not have an
+up-to-date trusted root. Do **not** turn off certificate verification. Obtain
+the trusted root CA from the machine/security administrator and use the PEM
+bundle explicitly:
+
+```powershell
+python scripts/fetch_data.py --set ml-25m --ca-bundle "C:\\path\\to\\proxy-root.pem"
+```
+
+The `.part` file is kept, so this resumes the interrupted transfer. The same
+flag works with `ml-latest-small`. Alternatively, install the trusted root in
+Windows' **Trusted Root Certification Authorities** store or set
+`$env:SSL_CERT_FILE` to a PEM bundle before starting the wizard; Python's
+normal system trust remains enabled. Never use an unverified TLS context or
+`curl -k` for this download.
 
 Options 3–5 accept a path and fall back to the documented default, so a run
 that used option 1 can be finished by pressing Enter. The trainer checks both

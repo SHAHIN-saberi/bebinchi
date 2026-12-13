@@ -135,6 +135,12 @@ def test_the_download_offers_the_big_dataset_too() -> None:
     assert "--set ml-25m" in out
 
 
+def test_the_download_menu_passes_a_ca_bundle_path_as_one_argument() -> None:
+    ca_bundle = "/tmp/corporate certs/root-ca.pem"
+    out = bash("run_menu", stdin=f"1\n2\n{ca_bundle}\n")
+    assert f"--ca-bundle {ca_bundle}" in out
+
+
 def test_cancelling_the_download_runs_nothing() -> None:
     out = bash("run_menu", stdin="1\n3\n")
     assert "Nothing downloaded." in out
@@ -186,6 +192,48 @@ def test_empty_input_finishes_setup() -> None:
     out = bash("run_menu", stdin="\n")
     assert "Nothing else to do." in out
     assert "EXEC" not in out
+
+
+def test_existing_env_with_blank_graph_password_stops_before_compose(tmp_path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "BBCHI_SECRET_KEY=present-secret\nBBCHI_NEO4J_PASSWORD=\n",
+        encoding="utf-8",
+    )
+    script = textwrap.dedent(f"""
+        set -uo pipefail
+        ENV_FILE={str(env_file)!r}
+        say() {{ printf 'SAY %s\\n' "$*"; }}
+        warn() {{ printf 'WARN %s\\n' "$*" >&2; }}
+        die() {{ printf 'DIE %s\\n' "$*" >&2; exit 1; }}
+        source <(sed -n '/^validate_required_env()/,/^}}/p' {SCRIPT})
+        validate_required_env
+    """)
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert "BBCHI_NEO4J_PASSWORD" in output
+    assert "Required .env settings are incomplete" in output
+    assert "present-secret" not in output
+
+
+def test_a_valid_existing_env_passes_validation(tmp_path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "BBCHI_SECRET_KEY=secret-value\nBBCHI_NEO4J_PASSWORD=graph-password-long\n",
+        encoding="utf-8",
+    )
+    script = textwrap.dedent(f"""
+        set -uo pipefail
+        ENV_FILE={str(env_file)!r}
+        say() {{ printf 'SAY %s\\n' "$*"; }}
+        warn() {{ printf 'WARN %s\\n' "$*" >&2; }}
+        die() {{ printf 'DIE %s\\n' "$*" >&2; exit 1; }}
+        source <(sed -n '/^validate_required_env()/,/^}}/p' {SCRIPT})
+        validate_required_env
+    """)
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_the_collector_runs_inside_the_container() -> None:
