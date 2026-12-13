@@ -24,12 +24,11 @@ say()  { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 
-# The download step is the one thing that runs before there is any container,
-# and on a machine where Docker is still being installed it must keep working:
-# it only needs python3 and a network. Everything else is checked here, once.
+# Host-only MovieLens download/verification steps can run before there is a
+# container and only need python3. Everything else is checked here, once.
 needs_docker() {
-  [[ "${2:-}" == "download" ]] && return 1
-  [[ "${1:-}" == "4" && "${2:-}" == "download" ]] && return 1
+  [[ "${2:-}" == "download" || "${2:-}" == "verify" ]] && return 1
+  [[ "${1:-}" == "4" && ( "${2:-}" == "download" || "${2:-}" == "verify" ) ]] && return 1
   return 0
 }
 if needs_docker "${1:-}" "${2:-}"; then
@@ -192,19 +191,8 @@ case "$stage" in
     wait_ready || { warn "Not ready in 180 s. Last container logs:"; docker compose "${compose_args[@]}" logs --tail 40 app || true; exit 1; }
     ;;
   4)
-    # The download step runs on the host and needs no container, so it must be
-    # reachable before anything has been started: that is when the data is
-    # first needed. Everything after it is checked again, in run_menu.
-    if [[ "${2:-}" != "download" ]]; then
-      if ! docker compose "${compose_args[@]}" exec -T app true >/dev/null 2>&1; then
-        warn "The container is not running; the data steps cannot reach it."
-        say "Run option 1 or 2 first, or 'dev_up.sh 4 download' for just the data."
-        exit 1
-      fi
-    fi
-    # A download-only run is handled after the menu is defined, because bash
-    # has not read `run_menu` yet at this point in the file. It falls through
-    # to the block below `run_menu`'s definition.
+    # The menu includes host-only download/verification steps. Container-backed
+    # actions perform their own liveness check after the operator selects them.
     ;;
   5)
     docker compose "${compose_args[@]}" ps || true
@@ -258,6 +246,15 @@ IN_CONTAINER_DATA="/var/lib/bbchi"
 
 in_container() {
   docker compose "${compose_args[@]}" exec -T "$APP_SERVICE" "$@"
+}
+
+require_app() {
+  if docker compose "${compose_args[@]}" exec -T "$APP_SERVICE" true >/dev/null 2>&1; then
+    return 0
+  fi
+  warn "The app container is stopped, so this data step cannot run."
+  say "Return to the first menu and choose 2) Start only, then reopen the Data menu."
+  return 1
 }
 
 # Push a host file into the container and echo the path it landed on.
@@ -337,6 +334,33 @@ step_download() {
 
 # Both dataset folders are checked: the small one is what the download step
 # offers first, and the 25M path is what the runbook documents.
+step_verify() {
+  say "Verify manually downloaded MovieLens files."
+  say "The verifier accepts the ZIP or an extracted folder and installs the needed CSVs under data/raw/."
+  local set source_default source
+  printf 'Dataset: 1) ml-latest-small  2) ml-25m [2]: '
+  read -r set || set="2"
+  set="${set:-2}"
+  case "$set" in
+    1) set="ml-latest-small" ;;
+    2) set="ml-25m" ;;
+    *) warn "Unknown dataset selection; nothing verified."; return 1 ;;
+  esac
+  say "Official ZIP: https://files.grouplens.org/datasets/movielens/$set.zip"
+  source_default="$ROOT/data/raw/$set.zip"
+  if [[ ! -f "$source_default" && -f "$ROOT/data/raw/$set/$set.zip" ]]; then
+    source_default="$ROOT/data/raw/$set/$set.zip"
+  elif [[ ! -f "$source_default" && -d "$ROOT/data/raw/$set" ]]; then
+    source_default="$ROOT/data/raw/$set"
+  fi
+  source="$(ask_path 'Path to the MovieLens ZIP or extracted folder' "$source_default")"
+  [[ -e "$source" ]] || { warn "Not found: $source"; return 1; }
+  python3 "$ROOT/scripts/verify_movielens.py" --set "$set" --source "$source" || {
+    warn "Verification failed; no training files were installed."
+    return 1
+  }
+}
+
 find_ratings() {
   local name
   for name in ml-25m ml-latest-small; do
@@ -464,20 +488,23 @@ run_menu() {
     say "  4) Load catalogue.json into the graph  (required before the app shows titles)"
     say "  5) Train the models                   (needs option 1 done)"
     say "  6) All of the above, in order"
-    say "  7) Nothing — just finish setup"
-    printf 'Choice [7]: '
-    read -r choice || choice="7"
-    choice="${choice:-7}"
+    say "  7) Verify manually downloaded MovieLens files"
+    say "  8) Nothing — just finish setup"
+    printf 'Choice [8]: '
+    read -r choice || choice="8"
+    choice="${choice:-8}"
   fi
   case "$choice" in
     1) step_download ;;
-    2) step_wikidata ;;
-    3) step_import ;;
-    4) step_load ;;
-    5) step_train ;;
-    6) step_download; step_wikidata; step_import; step_load; step_train ;;
-    7) say "Nothing else to do." ;;
+    2) require_app && step_wikidata ;;
+    3) require_app && step_import ;;
+    4) require_app && step_load ;;
+    5) require_app && step_train ;;
+    6) require_app && { step_download; step_wikidata; step_import; step_load; step_train; } ;;
+    7) step_verify ;;
+    8) say "Nothing else to do." ;;
     download) step_download ;;
+    verify) step_verify ;;
     collect) step_wikidata ;;
     import) step_import ;;
     load) step_load ;;
@@ -486,14 +513,13 @@ run_menu() {
   esac
 }
 
-if [[ "$stage" == "4" && "${2:-}" == "download" ]]; then
-  # Straight to the download and out: the app was never touched, so the
-  # "Ready" banner and the admin prompt below would both be lies.
-  run_menu download
+if [[ "$stage" == "4" && ( "${2:-}" == "download" || "${2:-}" == "verify" ) ]]; then
+  # Host-only MovieLens actions can run even before the app container exists.
+  run_menu "${2}"
   exit 0
 fi
 
-run_menu "${2:-}"
+run_menu "${2:-}" || exit 1
 
 say "Ready: http://127.0.0.1:${APP_PORT}/"
 say ""

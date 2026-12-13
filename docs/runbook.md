@@ -51,7 +51,7 @@ of running everything:
 | 1 | Full setup — build, wait for readiness, create the administrator |
 | 2 | Start only — reuse the image already built, no compile, no `--build` |
 | 3 | Rebuild — re-run the build, then start and wait |
-| 4 | Data menu — requires a running container |
+| 4 | Data menu — download/verify work offline; other steps need a running container |
 | 5 | Status and logs — `ps` plus the last 40 log lines; writes no `.env` |
 | 6 | Quit |
 
@@ -129,7 +129,8 @@ find out that four separate scripts need running in a specific order:
 | 4 — load | `scripts/load_catalogue.py` | `catalogue.json` |
 | 5 — train | `prepare_movielens.py`, `build_models.py`, `train_stage1.py`, `train_stage2.py`, `--check` | a downloaded `ratings.csv` |
 | 6 | all of the above in order | |
-| 7 | nothing | |
+| 7 — verify manual files | `scripts/verify_movielens.py` | a MovieLens ZIP or extracted folder |
+| 8 | nothing | |
 
 The download is first because everything after it can run unattended once it
 is done. It offers two sizes:
@@ -150,6 +151,13 @@ byte it reached instead of starting the 250 MB over. An archive that is already
 unpacked is not downloaded again. The wizard also asks for an optional trusted
 CA PEM path; leave it blank on a normal connection, or provide the administrator-issued
 CA bundle if a TLS-inspecting proxy causes `CERTIFICATE_VERIFY_FAILED`.
+
+If the network download is blocked, get the official archives manually:
+
+- [`ml-25m.zip`](https://files.grouplens.org/datasets/movielens/ml-25m.zip)
+- [`ml-latest-small.zip`](https://files.grouplens.org/datasets/movielens/ml-latest-small.zip)
+
+In the data menu choose **7 — Verify manually downloaded MovieLens files**. Give it the ZIP path or the extracted folder. It checks the ZIP/CSV integrity, validates the required `ratings.csv`, `links.csv`, and `movies.csv` headers and rows, then installs only those files under `data/raw/<dataset>/` for the existing train step. No manual file renaming is needed.
 
 #### If MovieLens download reports `CERTIFICATE_VERIFY_FAILED`
 

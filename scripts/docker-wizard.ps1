@@ -735,6 +735,42 @@ function Invoke-StepDownload {
     Write-Say 'The train step will find this file without being asked.'
 }
 
+function Invoke-StepVerify {
+    Write-Say 'Verify manually downloaded MovieLens files.'
+    Write-Say 'Give the verifier the ZIP or extracted folder; required CSVs are installed under data\raw\.'
+    Write-Host '  1) ml-latest-small'
+    Write-Host '  2) ml-25m'
+    $which = Read-Host 'Dataset, default 2'
+    if (-not $which) { $which = '2' }
+    switch ($which) {
+        '1' { $set = 'ml-latest-small' }
+        '2' { $set = 'ml-25m' }
+        default { Write-Warn 'Unknown dataset selection; nothing was verified.'; return }
+    }
+    Write-Say "Official ZIP: https://files.grouplens.org/datasets/movielens/$set.zip"
+
+    $sourceDefault = Join-Path $Root "data/raw/$set.zip"
+    if (-not (Test-Path -LiteralPath $sourceDefault)) {
+        $nestedArchive = Join-Path $Root "data/raw/$set/$set.zip"
+        $datasetFolder = Join-Path $Root "data/raw/$set"
+        if (Test-Path -LiteralPath $nestedArchive) { $sourceDefault = $nestedArchive }
+        elseif (Test-Path -LiteralPath $datasetFolder -PathType Container) { $sourceDefault = $datasetFolder }
+        else { $sourceDefault = '' }
+    }
+    $source = Read-PathOrDefault -Prompt 'MovieLens ZIP or extracted folder path' -Default $sourceDefault
+    if (-not $source -or -not (Test-Path -LiteralPath $source)) {
+        Write-Warn 'Choose the downloaded ZIP or its extracted folder, then run verification again.'
+        return
+    }
+
+    $verifier = Join-Path $ScriptDir 'verify_movielens.py'
+    & python $verifier --set $set --source $source
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn 'Verification failed; no training files were installed.'
+        return
+    }
+}
+
 function Find-Ratings {
     # Both dataset folders are checked: the small one is what the download
     # step offers first, and the 25M path is what the runbook documents.
@@ -809,7 +845,7 @@ function Invoke-StepTrain {
 }
 
 # ---------------------------------------------------------------------------
-# The data menu. Same six options as the shell wizard, same order.
+# The data menu. Same options as the shell wizard, same order.
 # ---------------------------------------------------------------------------
 
 function Invoke-RunMenu {
@@ -825,9 +861,10 @@ function Invoke-RunMenu {
         Write-Host '  4) Load catalogue.json into the graph   required before the app shows titles'
         Write-Host '  5) Train the models                    needs option 1 done'
         Write-Host '  6) All of the above, in order'
-        Write-Host '  7) Nothing, just finish setup'
-        $choice = Read-Host 'Choice, default 7'
-        if (-not $choice) { $choice = '7' }
+        Write-Host '  7) Verify manually downloaded MovieLens files'
+        Write-Host '  8) Nothing, just finish setup'
+        $choice = Read-Host 'Choice, default 8'
+        if (-not $choice) { $choice = '8' }
     }
 
     switch ($choice) {
@@ -853,7 +890,9 @@ function Invoke-RunMenu {
                 throw
             }
         }
-        '7' { Write-Say 'Nothing else to do.' }
+        '7' { Invoke-StepVerify }
+        '8' { Write-Say 'Nothing else to do.' }
+        'verify' { Invoke-StepVerify }
         'download' { Invoke-StepDownload }
         'collect' { Invoke-StepWikidata }
         'import' { Invoke-StepImport }
@@ -997,6 +1036,7 @@ function Show-Help {
     Write-Say '  dev_up.bat 6          quit'
     Write-Say ''
     Write-Say '  dev_up.bat 4 -Data download  fetch the ratings without the menu'
+    Write-Say '  dev_up.bat 4 -Data verify    verify a manually downloaded dataset'
     Write-Say '  dev_up.bat 4 -Data train     run one data step without the menu'
     Write-Say ''
     Write-Say 'Environment:'
