@@ -513,21 +513,19 @@ Two inputs are not in the repository, and both are deliberate:
 # the seed, if you do not already have it (writes ~1,800 works)
 python google_drive/collect_wikidata_seed.py
 
-# the ratings, without leaving the terminal (menu option 1 does this for you)
+# ratings.csv, movies.csv and links.csv (menu option 1 downloads all of them)
 python scripts/fetch_data.py --set ml-25m
-
-# interactions from MovieLens 25M
-python scripts/prepare_movielens.py \
-  --ratings data/raw/ml-25m/ratings.csv \
-  --out data/raw/interactions.csv
 ```
 
 `prepare_movielens.py` maps the 0.5–5.0 star scale onto the project's 1–10
 scale (a 5-star rating is 10/10), then applies the approved thresholds:
 **≥ 6 is positive (`1.0`)**, **≤ 4 is negative (`-1.0`)**, and the neutral
-band (4.5 stars → 9.0, and 2.5 stars → 5.0) is dropped. MovieLens ids are not
-project title ids, so without a `--catalogue` crosswalk carrying
-`movielens_id` the trainer will refuse the file rather than mis-join it.
+band (4.5 stars → 9.0, and 2.5 stars → 5.0) is dropped. MovieLens `movieId`s
+are not project title IDs. The collector/importer therefore preserves exact
+IMDb and TMDb IDs, and the converter joins MovieLens `links.csv` to those IDs.
+It only accepts an unambiguous exact match; conflicting or unmapped IDs are
+skipped, never guessed. If there are no matches, training stops before writing
+an interactions file.
 
 ### Step 1 — catalogue
 
@@ -546,6 +544,21 @@ feature) and **age_band** (a rating is a review decision, not a statement).
 
 Expect the first run to produce a substantial review file — that is the
 taxonomy telling you which crosswalk entries to add, one at a time.
+
+Once both inputs exist, create interactions using the exact external-ID
+crosswalk before training:
+
+```bash
+python scripts/prepare_movielens.py \\
+  --ratings data/raw/ml-25m/ratings.csv \\
+  --links data/raw/ml-25m/links.csv \\
+  --catalogue data/derived/catalogue.json \\
+  --out data/raw/interactions.csv
+```
+
+The Windows and shell wizards run this same command and copy the files into
+the container for you. Re-collect and re-import the Wikidata seed after
+updating the project so the catalogue includes the IMDb/TMDb identifiers.
 
 ### Step 1b — load the catalogue into the graph
 

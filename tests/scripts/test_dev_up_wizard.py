@@ -277,6 +277,13 @@ def test_train_without_ratings_skips_instead_of_failing() -> None:
     assert "prepare_movielens" not in out
 
 
+def test_train_step_requires_and_passes_movielens_links_crosswalk() -> None:
+    source = SCRIPT.read_text(encoding="utf-8")
+    train = source[source.index("step_train() {"):source.index("# The menu. Each entry")]
+    assert '"$(dirname "$ratings")/links.csv"' in train
+    assert "--links \"$links_in\" --catalogue \"$catalogue_in\"" in train
+
+
 def test_prompts_never_pollute_a_captured_value() -> None:
     """`push_in`/`ask_path` output is captured into a variable.
 

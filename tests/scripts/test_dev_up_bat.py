@@ -707,6 +707,13 @@ def test_the_trainer_finds_a_downloaded_dataset_without_a_prompt(ps1: str) -> No
     assert "-Default $found" in train
 
 
+def test_trainer_uses_the_movie_links_crosswalk(ps1: str) -> None:
+    train = ps1[ps1.index("function Invoke-StepTrain"):ps1.index("function Invoke-RunMenu")]
+    assert "links.csv" in train
+    assert "--links $linksIn --catalogue $catIn" in train
+    assert "--out \"$IN_CONTAINER_DATA/data/raw/interactions.csv\"" in train
+
+
 def test_all_of_the_above_downloads_before_training(ps1: str) -> None:
     body = ps1[ps1.index("switch ($choice) {"):]
     all_block = body[body.index("'6' {"):body.index("'7' {")]
