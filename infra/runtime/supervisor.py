@@ -258,8 +258,10 @@ def neo4j_command() -> list[str]:
 
 
 def django_command(port: int) -> list[str]:
+    # Use manage.py rather than `python -m django`: the project entry point
+    # sets DJANGO_SETTINGS_MODULE and adds the repository root to sys.path.
     return [
-        python_bin(), "-m", "django", "runserver", f"0.0.0.0:{port}", "--noreload",
+        python_bin(), "apps/api/manage.py", "runserver", f"0.0.0.0:{port}", "--noreload",
     ]
 
 
