@@ -37,6 +37,22 @@ if needs_docker "${1:-}" "${2:-}"; then
   docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not available."
 fi
 
+validate_required_env() {
+  local missing=()
+  if ! awk -F= '$1 == "BBCHI_SECRET_KEY" { sub(/^[^=]*=/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); value=$0 } END { exit (value == "") }' "$ENV_FILE"; then
+    missing+=("BBCHI_SECRET_KEY")
+  fi
+  if ! awk -F= '$1 == "BBCHI_NEO4J_PASSWORD" { sub(/^[^=]*=/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); value=$0 } END { exit (length(value) < 8) }' "$ENV_FILE"; then
+    missing+=("BBCHI_NEO4J_PASSWORD (at least 8 characters)")
+  fi
+  if ((${#missing[@]})); then
+    warn "The existing .env is missing required values: ${missing[*]}"
+    say "Edit $ENV_FILE and fill them in; the wizard will not replace your existing .env."
+    say "Use a unique Neo4j password of at least 8 characters. Do not paste secrets into chat or logs."
+    die "Required .env settings are incomplete; no container was started."
+  fi
+}
+
 prepare_build() {
   if [[ -f "$ENV_FILE" ]]; then
     say "Using the existing .env (not overwritten)."
@@ -46,6 +62,7 @@ prepare_build() {
       || die "Could not write .env."
     say ".env written with mode 600."
   fi
+  validate_required_env
 }
 
 # --- Base images -------------------------------------------------------------
@@ -284,7 +301,8 @@ ask_path() {
 step_download() {
   # On the host, not in the container: the file is up to 250 MB and the
   # trainers read it from data/raw after it has been copied in.
-  local which set
+  local which set ca_bundle retry
+  local -a download_args
   say ""
   say "Which MovieLens data do you want?"
   say "  1) ml-latest-small   100k ratings,   9k titles,  ~1 MB   seconds"
@@ -297,10 +315,20 @@ step_download() {
     2) set="ml-25m" ;;
     *) say "Nothing downloaded."; return 0 ;;
   esac
+  printf 'Trusted CA bundle PEM path (Enter if not needed): '
+  read -r ca_bundle || ca_bundle=""
+  download_args=(--set "$set")
+  if [[ -n "$ca_bundle" ]]; then
+    download_args+=(--ca-bundle "$ca_bundle")
+  fi
   say "Downloading $set. A dropped connection resumes where it stopped."
-  if ! python3 "$ROOT/scripts/fetch_data.py" --set "$set"; then
+  if ! python3 "$ROOT/scripts/fetch_data.py" "${download_args[@]}"; then
     warn "The download did not finish."
     say "Run this step again and it continues from the byte it reached."
+    printf -v retry '%q ' python3 "$ROOT/scripts/fetch_data.py" "${download_args[@]}"
+    say "  ${retry% }"
+    say "If the error says CERTIFICATE_VERIFY_FAILED, use your trusted proxy CA bundle or install its root CA."
+    say "You can also set SSL_CERT_FILE to the PEM bundle; do not disable TLS verification."
     return 1
   fi
   say ""

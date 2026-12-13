@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import http.server
 import importlib.util
+import ssl
 import threading
+import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -174,6 +176,54 @@ def test_keep_archive_leaves_it_for_the_next_run(fd, tmp_path) -> None:
         point_at(fd, server.url, tmp_path / "repo")
         assert fd.main(["--set", "ml-latest-small", "--keep-archive"]) == 0
     assert len(list((tmp_path / "repo").rglob("*.zip"))) == 1
+
+
+def test_download_passes_explicit_tls_context_to_urllib(fd, tmp_path, monkeypatch) -> None:
+    context = ssl.create_default_context()
+    observed = {}
+
+    def reject_request(request, **kwargs):
+        observed.update(kwargs)
+        raise urllib.error.URLError("test stop")
+
+    monkeypatch.setattr(fd.urllib.request, "urlopen", reject_request)
+    with pytest.raises(urllib.error.URLError):
+        fd.download("https://example.invalid/data.zip", tmp_path / "archive.zip", context)
+    assert observed["context"] is context
+
+
+def test_ca_bundle_is_used_without_disabling_certificate_verification(fd, tmp_path, monkeypatch) -> None:
+    archive = make_archive(tmp_path)
+    context = ssl.create_default_context()
+    received = {}
+
+    def fake_download(url, target, ssl_context=None):
+        received["context"] = ssl_context
+        target.write_bytes(archive.read_bytes())
+
+    monkeypatch.setattr(fd.ssl, "create_default_context", lambda cafile: context)
+    monkeypatch.setattr(fd, "download", fake_download)
+    dest = point_at(fd, "https://example.invalid/data.zip", tmp_path / "repo")
+
+    assert fd.main(["--set", "ml-latest-small", "--ca-bundle", "proxy-root.pem"]) == 0
+    assert received["context"] is context
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    assert (dest / "ratings.csv").is_file()
+
+
+def test_certificate_failure_prints_safe_remediation(fd, tmp_path, monkeypatch, capsys) -> None:
+    def fail_download(*args, **kwargs):
+        raise urllib.error.URLError(ssl.SSLCertVerificationError("untrusted issuer"))
+
+    monkeypatch.setattr(fd, "download", fail_download)
+    point_at(fd, "https://example.invalid/data.zip", tmp_path / "repo")
+
+    assert fd.main(["--set", "ml-latest-small"]) == 1
+    out = capsys.readouterr().out
+    assert "TLS-inspecting proxy" in out
+    assert "--ca-bundle" in out
+    assert "Do not disable TLS certificate verification" in out
 
 
 def test_a_second_run_does_not_download_again(fd, tmp_path) -> None:
