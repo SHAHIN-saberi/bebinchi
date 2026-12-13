@@ -667,12 +667,28 @@ function Pull-Out {
         [Parameter(Mandatory)][string]$ContainerPath,
         [Parameter(Mandatory)][string]$HostPath
     )
-    if (Test-Path -LiteralPath $HostPath) {
-        Remove-Item -LiteralPath $HostPath -Recurse -Force -ErrorAction SilentlyContinue
+
+    $parent = Split-Path -Parent $HostPath
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    $stagedPath = Join-Path $parent ".bbchi-copy-$([guid]::NewGuid().ToString('N'))"
+    $code = Invoke-Compose cp "${APP_SERVICE}:$ContainerPath" $stagedPath
+    if ($code -ne 0 -or -not (Test-Path -LiteralPath $stagedPath)) {
+        Remove-Item -LiteralPath $stagedPath -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Warn "Could not copy back $ContainerPath. The existing host copy was left untouched."
+        return $false
     }
-    $code = Invoke-Compose cp "${APP_SERVICE}:$ContainerPath" $HostPath
-    if ($code -ne 0) {
-        Write-Warn "Could not copy back $ContainerPath. It may not have been written."
+
+    try {
+        if (Test-Path -LiteralPath $HostPath) {
+            Remove-Item -LiteralPath $HostPath -Recurse -Force
+        }
+        Move-Item -LiteralPath $stagedPath -Destination $HostPath -Force
+        return $true
+    }
+    catch {
+        Remove-Item -LiteralPath $stagedPath -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Warn "Could not install the copied files at $HostPath."
+        return $false
     }
 }
 
@@ -704,7 +720,9 @@ function Invoke-StepWikidata {
         Write-Say 'Check that Docker has network access, then run this file again.'
         Write-Die 'The collector failed.'
     }
-    Pull-Out "$IN_CONTAINER_DATA/datasets/raw/wikidata" (Join-Path $Root 'datasets/raw/wikidata')
+    if (-not (Pull-Out '/app/datasets/raw/wikidata' (Join-Path $Root 'datasets/raw/wikidata'))) {
+        Write-Die 'The collector succeeded but its seed could not be copied to the project. Retry after checking the host path.'
+    }
     Write-Say 'Seed copied to datasets\raw\wikidata\'
 }
 
@@ -735,8 +753,12 @@ function Invoke-StepImport {
         --seed $seedIn @labelsArgs --out "$IN_CONTAINER_DATA/data/derived/catalogue.json"
     if ($code -ne 0) { Write-Die 'Import failed.' }
 
-    Pull-Out "$IN_CONTAINER_DATA/data/derived" (Join-Path $Root 'data/derived')
-    Pull-Out "$IN_CONTAINER_DATA/data/review" (Join-Path $Root 'data/review')
+    if (-not (Pull-Out "$IN_CONTAINER_DATA/data/derived" (Join-Path $Root 'data/derived'))) {
+        Write-Die 'Imported catalogue could not be copied back to data\derived\.'
+    }
+    if (-not (Pull-Out "$IN_CONTAINER_DATA/data/review" (Join-Path $Root 'data/review'))) {
+        Write-Die 'Review file could not be copied back to data\review\.'
+    }
     Write-Say 'catalogue.json written to data\derived\'
     Write-Say 'Review file written to data\review\. Values the taxonomy does not approve yet.'
 }
@@ -884,7 +906,9 @@ function Invoke-StepTrain {
         --ratings $ratingsIn --links $linksIn --catalogue $catIn `
         --out "$IN_CONTAINER_DATA/data/raw/interactions.csv"
     if ($code -ne 0) { Write-Die 'prepare_movielens.py failed.' }
-    Pull-Out "$IN_CONTAINER_DATA/data/raw/interactions.csv" (Join-Path $Root 'data/raw/interactions.csv')
+    if (-not (Pull-Out "$IN_CONTAINER_DATA/data/raw/interactions.csv" (Join-Path $Root 'data/raw/interactions.csv'))) {
+        Write-Die 'Prepared interactions could not be copied back to data\raw\.'
+    }
 
     $code = Invoke-Compose exec -T $APP_SERVICE python scripts/build_models.py --catalogue $catIn
     if ($code -ne 0) { Write-Die 'build_models.py failed.' }
