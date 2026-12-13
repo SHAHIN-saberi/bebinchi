@@ -663,6 +663,13 @@ def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> N
         assert needle in sh, f"the shell data menu is missing {needle!r}"
 
 
+def test_windows_push_in_uses_python_for_container_directory_creation(ps1: str) -> None:
+    push = ps1[ps1.index("function Push-In"):ps1.index("function Pull-Out")]
+    assert "Path('/var/lib/bbchi/incoming').mkdir(parents=True, exist_ok=True)" in push
+    assert "mkdir -p" not in push
+    assert "if ($mkdirCode -ne 0)" in push
+
+
 def test_windows_pull_out_creates_parent_and_preserves_existing_data_on_copy_failure(ps1: str) -> None:
     pull = ps1[ps1.index("function Pull-Out"):ps1.index("function Read-PathOrDefault")]
     assert "New-Item -ItemType Directory -Force -Path $parent" in pull

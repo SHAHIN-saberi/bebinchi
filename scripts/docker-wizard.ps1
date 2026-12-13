@@ -653,7 +653,11 @@ function Push-In {
     # `$null =` rather than `| Out-Null`: Invoke-Compose returns an exit code,
     # and a bare call would put that code on this function's output stream,
     # so the caller would receive `0` and a path.
-    $null = Invoke-Compose exec -T $APP_SERVICE mkdir -p "$IN_CONTAINER_DATA/incoming"
+    $mkdirCode = Invoke-Compose exec -T $APP_SERVICE python -c "from pathlib import Path; Path('/var/lib/bbchi/incoming').mkdir(parents=True, exist_ok=True)"
+    if ($mkdirCode -ne 0) {
+        Write-Warn 'Could not create the container incoming directory.'
+        return $null
+    }
     $copyCode = Invoke-Compose cp $Path "${APP_SERVICE}:$IN_CONTAINER_DATA/incoming/$Name"
     if ($copyCode -ne 0) {
         Write-Warn "Could not copy $Path into the container."
