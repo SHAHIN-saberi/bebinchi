@@ -657,6 +657,7 @@ def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> N
         "Load catalogue.json into the graph",
         "Train the models",
         "All of the above, in order",
+        "Verify manually downloaded MovieLens files",
     ):
         assert needle in ps1, f"the Windows data menu is missing {needle!r}"
         assert needle in sh, f"the shell data menu is missing {needle!r}"
@@ -665,6 +666,7 @@ def test_the_data_menu_has_the_same_options_as_the_shell_wizard(ps1: str, ) -> N
 def test_interactive_windows_data_steps_guard_against_a_stopped_app(ps1: str) -> None:
     menu = ps1[ps1.index("function Invoke-RunMenu"):ps1.index("# Stages")]
     assert "'2' { if (Assert-DataContainer) { Invoke-StepWikidata } }" in menu
+    assert "'7' { Invoke-StepVerify }" in menu
     assert "if (-not (Assert-DataContainer)) { return }" in menu
     guard = ps1[ps1.index("function Assert-DataContainer"):ps1.index("function Invoke-StageData")]
     assert "Start only" in guard

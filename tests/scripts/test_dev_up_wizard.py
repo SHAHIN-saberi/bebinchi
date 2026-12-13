@@ -67,6 +67,7 @@ def bash(body: str, stdin: str = "", env: dict[str, str] | None = None) -> str:
         source <(sed -n '/^pull_out()/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_wikidata/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_download/,/^}}/p' {SCRIPT})
+        source <(sed -n '/^step_verify/,/^}}/p' {SCRIPT})
         source <(sed -n '/^find_ratings/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_import/,/^}}/p' {SCRIPT})
         source <(sed -n '/^step_load/,/^}}/p' {SCRIPT})
@@ -111,12 +112,13 @@ def test_the_menu_offers_every_pipeline_step(wizard: str) -> None:
         "Import the seed into catalogue.json",
         "Load catalogue.json into the graph",
         "Train the models",
+        "Verify manually downloaded MovieLens files",
     ):
         assert label in menu, label
 
 
-def test_menu_seven_runs_nothing() -> None:
-    out = bash("run_menu", stdin="7\n")
+def test_menu_eight_runs_nothing() -> None:
+    out = bash("run_menu", stdin="8\n")
     assert "Nothing else to do." in out
     assert "EXEC" not in out
     assert "DOCKER" not in out
@@ -128,6 +130,15 @@ def test_the_download_is_a_menu_choice() -> None:
     out = bash("run_menu", stdin="1\n1\n")
     assert "fetch_data.py" in out
     assert "--set ml-latest-small" in out
+
+
+def test_manual_movie_lens_verification_is_a_menu_option(tmp_path: Path) -> None:
+    source = tmp_path / "ml-25m.zip"
+    source.write_bytes(b"test placeholder")
+    out = bash(f'ROOT={tmp_path}; run_menu', stdin=f"7\n2\n{source}\n")
+    assert "verify_movielens.py" in out
+    assert f"--set ml-25m --source {source}" in out
+    assert "https://files.grouplens.org/datasets/movielens/ml-25m.zip" in out
 
 
 def test_the_download_offers_the_big_dataset_too() -> None:
@@ -168,11 +179,11 @@ def test_a_preset_skips_the_prompt() -> None:
     assert "What would you like to do?" not in out
 
 
-def test_a_download_only_run_skips_docker_entirely() -> None:
-    """The data is needed on machines where the container is not up yet."""
+def test_host_only_movie_lens_steps_skip_docker_entirely() -> None:
+    """Manual downloads and verification work before the app starts."""
     text = SCRIPT.read_text(encoding="utf-8")
     guard = text[text.index("needs_docker() {"):text.index("prepare_build() {")]
-    assert '[[ "${2:-}" == "download" ]] && return 1' in guard
+    assert '"${2:-}" == "download" || "${2:-}" == "verify"' in guard
     body = text[text.index('if needs_docker "${1:-}" "${2:-}"; then'):]
     assert body.index("docker compose version") < body.index("fi")
 
