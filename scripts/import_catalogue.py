@@ -189,58 +189,52 @@ def first_runtime(value: str | None) -> int | None:
     return None
 
 
-# Standalone callers (training fixtures and small one-off imports) do not have
-# a ``main`` pre-allocation pass.  Keep a process-local registry for those
-# calls; ``main`` always supplies its own persisted maps, so separate runs do
-# not share accidental state.  A QID is never used as an API identifier.
+# C-512: canonical catalogue IDs are deterministic UUIDv5 values.  The
+# source-qualified URN keeps titles and people in the Wikidata namespace while
+# the QID itself remains an ExternalAlias, never the API identifier.
+CATALOG_ID_NAMESPACE = uuid.NAMESPACE_URL
 _STANDALONE_IDS: dict[str, str] = {}
 
 
 def _is_uuid(value: object) -> bool:
+    """Return whether *value* is a lowercase RFC 4122 UUID string."""
     try:
         parsed = uuid.UUID(str(value))
     except (ValueError, TypeError, AttributeError):
         return False
-    return parsed.version == 4 and str(parsed) == str(value).lower()
+    return str(parsed) == str(value).lower()
+
+
+def canonical_id(source_id: str) -> str:
+    """Return the stable UUIDv5 for a source-qualified Wikidata identifier."""
+    return str(uuid.uuid5(CATALOG_ID_NAMESPACE, f"urn:wikidata:{source_id}"))
 
 
 def qids_to_ids(
     qids: list[str], labels: dict[str, str], id_map: dict[str, str] | None = None,
 ) -> list[str]:
-    """Return one canonical UUIDv4 per QID, reusing an explicit map.
+    """Return deterministic UUIDv5 IDs, retaining the old call signature.
 
-    ``labels`` remains in the signature for compatibility with the old
-    crosswalk caller.  Values in it are labels, not identifiers; only values
-    that are themselves UUIDv4 strings are accepted as preallocated IDs.  The
-    optional ``id_map`` is the preferred API for a persistent crosswalk.
+    ``labels`` is retained for compatibility with the old crosswalk caller;
+    labels are display values and are never used as identifiers.  An explicit
+    map is updated with the canonical values, including when it contains a
+    legacy random UUID, so an old map cannot defeat determinism.
     """
-    mapping = id_map if id_map is not None else {}
-    result: list[str] = []
-    for qid in qids:
-        candidate = mapping.get(qid)
-        if candidate is None and id_map is None:
-            candidate = labels.get(qid)
-        if candidate is not None and _is_uuid(candidate):
-            result.append(str(candidate))
-            continue
-        if id_map is None and qid not in _STANDALONE_IDS:
-            _STANDALONE_IDS[qid] = str(uuid.uuid4())
-        result.append(_new_id(mapping if id_map is not None else _STANDALONE_IDS, qid))
-    return result
+    del labels
+    mapping = id_map if id_map is not None else _STANDALONE_IDS
+    return [_new_id(mapping, qid) for qid in qids]
 
 
 def _new_id(mapping: dict[str, str] | None, source_id: str) -> str:
-    """Allocate and retain one random UUIDv4 for a source entity.
+    """Allocate and retain the canonical UUIDv5 for a source entity.
 
     Mutating a supplied map is intentional: a title and a series reference,
-    or several credits to one person, must not allocate different UUIDs while
-    the same import is being built.
+    or several credits to one person, must use the same value.  Existing
+    values are replaced when necessary so legacy UUIDv4 maps migrate to the
+    deterministic contract instead of being reused.
     """
     target = mapping if mapping is not None else _STANDALONE_IDS
-    existing = target.get(source_id)
-    if existing is not None and _is_uuid(existing):
-        return str(existing)
-    allocated = str(uuid.uuid4())
+    allocated = canonical_id(source_id)
     target[source_id] = allocated
     return allocated
 
@@ -436,9 +430,10 @@ def build_record(
     """Build one canonical record without inventing source facts.
 
     ``title_ids`` and ``person_ids`` are populated by ``main`` in a first
-    pass.  They make the random UUID stable across all rows and credits;
-    standalone callers still get valid random UUIDs.  Raw QIDs are retained
-    in ``aliases``/``person_aliases`` for verified crosswalk joins only.
+    pass.  They make the deterministic UUIDv5 stable across all rows and
+    credits; standalone callers get the same canonical values.  Raw QIDs are
+    retained in ``aliases``/``person_aliases`` for verified crosswalk joins
+    only.
     """
     resolved = resolve_media_type(row.get("media_types", ""), review, row)
     if resolved is None:
@@ -589,9 +584,10 @@ def main(argv: list[str] | None = None) -> int:
     with args.seed.open(encoding="utf-8-sig", newline="") as handle:
         seed_rows = list(csv.DictReader(handle))
 
-    # Allocate canonical IDs once per source entity and persist the map.  A
-    # random UUIDv4 is required, but a new random ID on every import would break
-    # snapshots and interaction joins; the derived map makes re-import stable.
+    # C-512 derives canonical IDs from the source-qualified URN.  Persist the
+    # crosswalk for audit/legacy migration, not as a substitute for derivation:
+    # a legacy random UUID is overwritten rather than silently reusing a new
+    # value on every import.
     stored_ids: dict[str, str] = {}
     if id_map_path.is_file():
         try:
@@ -603,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
             not isinstance(key, str) or not _is_uuid(value)
             for key, value in stored_ids.items()
         ):
-            print(f"id map must map source QIDs to UUIDv4 strings: {id_map_path}", file=sys.stderr)
+            print(f"id map must map source QIDs to UUID strings: {id_map_path}", file=sys.stderr)
             return 1
 
     source_qids: set[str] = set()
@@ -616,8 +612,7 @@ def main(argv: list[str] | None = None) -> int:
         for field in ("director_qids", "cast_member_qids", "voice_actor_qids"):
             person_qids.update(split_values(row.get(field)))
     for qid in sorted(source_qids | person_qids):
-        if qid not in stored_ids:
-            stored_ids[qid] = str(uuid.uuid4())
+        stored_ids[qid] = canonical_id(qid)
     title_ids = {qid: stored_ids[qid] for qid in source_qids}
     person_ids = {qid: stored_ids[qid] for qid in person_qids}
 

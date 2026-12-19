@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+import uuid
 from pathlib import Path
 
 import pytest
@@ -185,6 +186,37 @@ def test_age_band_is_never_inferred(importer) -> None:
     assert record["age_band"] is None
 
 
+def test_canonical_ids_are_deterministic_uuid5_and_qids_are_aliases(importer) -> None:
+    expected = str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:wikidata:Q42"))
+    first = importer.qids_to_ids(["Q42"], {"Q42": "A display label"}, {})
+    second = importer.qids_to_ids(["Q42"], {"Q42": "A renamed label"}, {})
+    assert first == [expected]
+    assert second == first
+    assert uuid.UUID(first[0]).version == 5
+    assert first[0] != "Q42"
+
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q42", "title_en": "A Film",
+         "media_types": "film"},
+        {}, importer.Review(),
+    )
+    assert record["id"] == expected
+    assert record["source_id"] == "Q42"
+    assert record["aliases"] == [{
+        "source": "wikidata", "source_id": "Q42", "match_method": "exact_id",
+    }]
+
+
+def test_legacy_random_id_map_is_migrated_to_uuid5(importer) -> None:
+    legacy = str(uuid.uuid4())
+    id_map = {"Q42": legacy}
+    assert importer.qids_to_ids(["Q42"], {}, id_map) == [
+        str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:wikidata:Q42"))
+    ]
+    assert id_map["Q42"] != legacy
+    assert uuid.UUID(id_map["Q42"]).version == 5
+
+
 def test_voice_actors_have_canonical_ids_and_distinct_roles(importer) -> None:
     record = importer.build_record(
         {**{f: "" for f in FIELDS}, "qid": "Q8", "title_en": "z",
@@ -220,8 +252,13 @@ def test_end_to_end_writes_sorted_json_and_review(tmp_path: Path, importer) -> N
     records = json.loads(out.read_text(encoding="utf-8"))
     assert [r["source_id"] for r in records] == ["Q10", "Q20"]  # Q30 dropped
     assert all(importer._is_uuid(record["id"]) for record in records)
+    assert all(uuid.UUID(record["id"]).version == 5 for record in records)
+    assert all(record["id"] == importer.canonical_id(record["source_id"])
+               for record in records)
     assert all(record["aliases"][0]["source_id"] == record["source_id"]
                for record in records)
+    id_map = json.loads((tmp_path / "id_map.json").read_text(encoding="utf-8"))
+    assert all(uuid.UUID(value).version == 5 for value in id_map.values())
     # A rerun reuses the persisted canonical IDs instead of reallocating them.
     first_ids = {record["source_id"]: record["id"] for record in records}
     assert importer.main(["--seed", str(seed), "--out", str(out),
