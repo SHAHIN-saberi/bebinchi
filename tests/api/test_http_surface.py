@@ -15,6 +15,11 @@ first end-to-end smoke run of the built app:
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import subprocess
+import sys
+
 import pytest
 
 from apps.api.catalog import repository
@@ -98,3 +103,47 @@ def test_health_bodies_carry_no_version_or_configuration(api):
     for path in ("/health/live", "/health/ready"):
         body = api.get(path).json()
         assert set(body) <= {"status", "reason"}
+
+
+def _import_settings(tmp_path, **overrides):
+    """Import the real settings in a clean subprocess (§16.4 startup gate)."""
+    root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    for name in (
+        "BBCHI_SECRET_KEY", "BBCHI_NEO4J_PASSWORD", "BBCHI_DEBUG",
+        "BBCHI_MAINTENANCE_FILE", "BBCHI_ALLOW_INSECURE_DEV",
+    ):
+        env.pop(name, None)
+    env.update({
+        "BBCHI_SECRET_KEY": "test-only-secret",
+        "BBCHI_NEO4J_PASSWORD": "test-graph-password",
+        "BBCHI_DEBUG": "false",
+        "BBCHI_DATA_ROOT": str(tmp_path),
+        "BBCHI_MAINTENANCE_FILE": str(tmp_path / "maintenance.flag"),
+        "PYTHONPATH": str(root),
+    })
+    for name, value in overrides.items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+    return subprocess.run(
+        [sys.executable, "-c", "import apps.api.config.settings"],
+        cwd=root, env=env, capture_output=True, text=True, check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "variable"),
+    [
+        ({"BBCHI_SECRET_KEY": None}, "BBCHI_SECRET_KEY"),
+        ({"BBCHI_NEO4J_PASSWORD": None}, "BBCHI_NEO4J_PASSWORD"),
+        ({"BBCHI_DEBUG": "true"}, "BBCHI_DEBUG"),
+        ({"BBCHI_MAINTENANCE_FILE": "relative/flag"}, "BBCHI_MAINTENANCE_FILE"),
+    ],
+)
+def test_settings_refuse_unsafe_startup_configuration(tmp_path, overrides, variable):
+    result = _import_settings(tmp_path, **overrides)
+    assert result.returncode == 2
+    assert variable in result.stderr
+    assert "Traceback" not in result.stderr

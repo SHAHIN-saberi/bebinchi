@@ -326,18 +326,30 @@ class ArchiveRestoreView(APIView):
     def post(self, request, archive_id):
         from .restore import restore_archive
 
-        confirmed = request.data.get("confirm")
-        if confirmed is not True:
-            raise ApiError("بازگردانی نیاز به تأیید صریح دارد.",
-                           status.HTTP_400_BAD_REQUEST, field="confirm")
         try:
-            result = restore_archive(archive_id=archive_id, actor=request.user)
+            confirmed = request.data.get("confirm")
+            if confirmed != "بازیابی":
+                raise ApiError("بازگردانی نیاز به تأیید صریح دارد.",
+                               status.HTTP_400_BAD_REQUEST, field="confirm")
+            result = restore_archive(
+                archive_id=archive_id,
+                actor=request.user,
+                # The typed phrase is the global half.  The list is the
+                # separate application-administrator confirmation for each
+                # account that is absent from the current database.
+                restore_deleted_accounts=True,
+                confirmed_deleted_accounts=request.data.get(
+                    "restore_deleted_accounts", []
+                ),
+            )
         except Exception as exc:                       # validation failures included
             ArchiveAudit.objects.create(
                 actor=request.user,
                 operation=ArchiveAudit.Operation.RESTORE,
                 result=ArchiveAudit.Result.REJECTED,
             )
+            if isinstance(exc, ApiError):
+                raise
             raise ApiError(
                 f"بازگردانی انجام نشد: {exc}", status.HTTP_400_BAD_REQUEST
             ) from exc

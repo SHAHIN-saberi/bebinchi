@@ -34,11 +34,14 @@ class CommentSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_author(self, obj) -> dict:
+        if obj.author is None:
+            return {"display_name": "کاربر"}
         return {"display_name": obj.author.public_display_name}
 
     def get_is_own(self, obj) -> bool:
         request = self.context.get("request")
         return bool(request and request.user.is_authenticated
+                    and obj.author_id is not None
                     and obj.author_id == request.user.id)
 
 

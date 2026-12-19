@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api, ApiFailure } from "../../lib/api";
 import { COPY, reasonLabel } from "../../lib/persian";
@@ -37,11 +37,15 @@ export function RecommendationsPage(): React.ReactElement {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [preview, setPreview] = useState<TitleCard | null>(null);
+  const cardsRef = useRef<Record<string, TitleCard>>({});
 
   const hydrate = useCallback(async (batch: RecommendationBatch) => {
+    // Read the ref, not a `cards` closure dependency.  Otherwise every card
+    // hydration changes `load`, which retriggers the mount effect and creates
+    // the recommendation/detail/recommendation reload loop.
     const missing = batch.results
       .map((item) => item.title_id)
-      .filter((id) => !(id in cards));
+      .filter((id) => !(id in cardsRef.current));
     if (missing.length === 0) return;
     // The feed carries ids only; fetch the cards through the public catalogue
     // detail route so the feed never grows a second, divergent shape.
@@ -54,8 +58,12 @@ export function RecommendationsPage(): React.ReactElement {
     for (const card of fetched) {
       if (card !== null) next[card.id] = card;
     }
-    setCards((previous) => ({ ...previous, ...next }));
-  }, [cards]);
+    setCards((previous) => {
+      const combined = { ...previous, ...next };
+      cardsRef.current = combined;
+      return combined;
+    });
+  }, []);
 
   const sendShown = useCallback(async (batch: RecommendationBatch) => {
     if (batch.exposure_id === null || batch.results.length === 0) return;

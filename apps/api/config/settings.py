@@ -10,6 +10,7 @@ Every environment variable is read here and nowhere else. The table in
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 # --------------------------------------------------------------------------
@@ -46,15 +47,21 @@ def _env_list(name: str) -> list[str]:
 # --------------------------------------------------------------------------
 DEBUG = _env_bool("BBCHI_DEBUG", False)
 
+
+def _startup_error(message: str) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(2)
+
+
 # Refuse to start without a secret (§16.4 startup validation, exit code 2).
+if DEBUG:
+    _startup_error("BBCHI_DEBUG must be false for the local V1 demo. Exit code 2.")
+
 SECRET_KEY = _env("BBCHI_SECRET_KEY")
 if not SECRET_KEY:
-    if DEBUG or _env_bool("BBCHI_ALLOW_INSECURE_DEV", False):
-        SECRET_KEY = "dev-only-insecure-secret-key-do-not-deploy"
-    else:
-        raise SystemExit(
-            "BBCHI_SECRET_KEY is required. Set it in .env (see .env.example). Exit code 2."
-        )
+    _startup_error(
+        "BBCHI_SECRET_KEY is required. Set it in .env (see .env.example). Exit code 2."
+    )
 
 ALLOWED_HOSTS = _env_list("BBCHI_ALLOWED_HOSTS") or ["*"]
 CSRF_TRUSTED_ORIGINS = _env_list("BBCHI_CSRF_TRUSTED_ORIGINS")
@@ -82,6 +89,7 @@ MIDDLEWARE = [
     "apps.api.common.middleware.ContentSecurityPolicyMiddleware",
     "apps.api.common.middleware.MaintenanceModeMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
+    "apps.api.common.middleware.AbsoluteSessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -147,6 +155,7 @@ SESSION_COOKIE_SECURE = _env_bool("BBCHI_COOKIE_SECURE", False)   # True behind 
 SESSION_COOKIE_AGE = 60 * 60 * 24 * 14                             # 14 days sliding
 SESSION_SAVE_EVERY_REQUEST = True                                  # sliding expiry
 SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+SESSION_ABSOLUTE_MAX_AGE = 60 * 60 * 24 * 30                       # C-461
 
 CSRF_COOKIE_HTTPONLY = False        # the SPA must read the token
 CSRF_COOKIE_SAMESITE = "Strict"
@@ -219,6 +228,10 @@ OMDB_API_KEY = _env("BBCHI_OMDB_API_KEY", "") or ""
 NEO4J_URI = _env("BBCHI_NEO4J_URI", "bolt://127.0.0.1:7687")
 NEO4J_USER = _env("BBCHI_NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = _env("BBCHI_NEO4J_PASSWORD", "") or ""
+if not NEO4J_PASSWORD:
+    _startup_error("BBCHI_NEO4J_PASSWORD is required. Exit code 2.")
+if not MAINTENANCE_FILE.is_absolute():
+    _startup_error("BBCHI_MAINTENANCE_FILE must be an absolute path. Exit code 2.")
 
 TRAIN_SEED = int(_env("BBCHI_TRAIN_SEED", "20261019"))
 RECOMMENDER_ENABLED = _env_bool("BBCHI_RECOMMENDER_ENABLED", True)

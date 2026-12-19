@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 
 import pytest
 from django.core.cache import cache
@@ -67,6 +68,9 @@ def engine(monkeypatch, catalogue):
     records = [title.to_record() for title in catalogue]
     fake = FakeEngine(records)
     monkeypatch.setattr(service, "_load_engine", lambda: fake)
+    # These contract tests exercise model-backed paths; the dedicated
+    # zero-event test below opts into the popularity fallback explicitly.
+    monkeypatch.setattr(service.graph, "has_interaction_history", lambda uid: True)
     cache.clear()
     return fake
 
@@ -79,6 +83,12 @@ def test_first_batch_is_ten_items_with_a_snapshot_and_cursor(member, engine):
     assert body["snapshot_id"]
     assert body["next_cursor"]
     assert [row["position"] for row in body["results"]] == list(range(10))
+
+
+def test_snapshot_id_uses_the_exact_utc_format(member, engine):
+    api, _ = member
+    snapshot_id = api.get("/api/recommendations/").json()["snapshot_id"]
+    assert re.fullmatch(r"\d{8}T\d{6}Z", snapshot_id)
 
 
 def test_item_shape_is_exactly_the_approved_one(member, engine):
@@ -179,10 +189,66 @@ def test_an_age_ceiling_removes_higher_band_titles(member, engine, catalogue):
     assert response.status_code in (200, 503)
 
 
+def test_age_ineligible_titles_are_excluded_before_the_pool_cut(
+    member, engine, graph, monkeypatch
+):
+    api, user = member
+    user.age_years = 10
+    user.save(update_fields=["age_years"])
+
+    titles = [
+        graph.add_title(title_original=f"old-{index}", age_band="18+")
+        for index in range(200)
+    ] + [
+        graph.add_title(title_original=f"eligible-{index}", age_band="0+")
+        for index in range(5)
+    ]
+    fake = FakeEngine([title.to_record() for title in titles])
+    monkeypatch.setattr(service, "_load_engine", lambda: fake)
+
+    response = api.get("/api/recommendations/")
+    assert response.status_code == 200, response.content
+    returned = {row["title_id"] for row in response.json()["results"]}
+    assert returned == {title.id for title in titles[200:]}
+    assert not returned & {title.id for title in titles[:200]}
+
+
+def test_zero_event_account_uses_popularity_without_stage1(
+    member, engine, monkeypatch
+):
+    api, _ = member
+    monkeypatch.setattr(service.graph, "has_interaction_history", lambda uid: False)
+
+    def unexpected_stage1(*args, **kwargs):
+        raise AssertionError("zero-event popularity must not call stage 1")
+
+    monkeypatch.setattr(engine, "stage1_pool", unexpected_stage1)
+    response = api.get("/api/recommendations/")
+    assert response.status_code == 200, response.content
+    assert response.json()["results"]
+    assert all(
+        row["reason_codes"] == ["popular"]
+        for row in response.json()["results"]
+    )
+
+
 def test_no_model_is_503_not_an_empty_list(member, monkeypatch):
     """§16.12: no artefact ⇒ 503 with the approved sentence, never silence."""
     monkeypatch.setattr(service, "_load_engine", lambda: None)
     api, _ = member
+    response = api.get("/api/recommendations/")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "سامانه‌ی پیشنهاد هنوز آماده نیست."}
+
+
+def test_kill_switch_stops_the_route_before_loading_a_model(member, monkeypatch, settings):
+    settings.RECOMMENDER_ENABLED = False
+    api, _ = member
+
+    def unexpected_load():
+        raise AssertionError("the disabled route must not load the engine")
+
+    monkeypatch.setattr(service, "_load_engine", unexpected_load)
     response = api.get("/api/recommendations/")
     assert response.status_code == 503
     assert response.json() == {"detail": "سامانه‌ی پیشنهاد هنوز آماده نیست."}
@@ -205,8 +271,36 @@ def test_cursor_offset_must_be_a_batch_boundary(member, engine):
     assert response.status_code == 400
 
 
-def test_snapshot_expires_after_the_documented_ttl(monkeypatch, member, engine):
+def test_recent_history_is_grouped_by_snapshot_not_by_batch(monkeypatch):
+    monkeypatch.setattr(snapshot, "_graph_available", lambda: False)
+    cache.clear()
+    snapshot.remember_shown("user", ["a"], "snapshot-1")
+    snapshot.remember_shown("user", ["b"], "snapshot-1")
+    snapshot.remember_shown("user", ["c"], "snapshot-2")
+    snapshot.remember_shown("user", ["d"], "snapshot-3")
+    snapshot.remember_shown("user", ["e"], "snapshot-4")
+
+    assert snapshot.recent_title_ids("user") == {"c", "d", "e"}
+
+
+def test_first_call_reuses_open_snapshot_and_replaces_it_when_exhausted(
+    member, engine
+):
     api, _ = member
+    first = api.get("/api/recommendations/").json()
+    reloaded = api.get("/api/recommendations/").json()
+    assert reloaded["snapshot_id"] == first["snapshot_id"]
+
+    cursor = first["next_cursor"]
+    while cursor is not None:
+        page = api.get(f"/api/recommendations/?cursor={cursor}").json()
+        cursor = page["next_cursor"]
+    fresh = api.get("/api/recommendations/").json()
+    assert fresh["snapshot_id"] != first["snapshot_id"]
+
+
+def test_snapshot_expires_after_the_documented_ttl(monkeypatch, member, engine):
+    api, user = member
     first = api.get("/api/recommendations/").json()
     cursor = first["next_cursor"]
 
@@ -214,7 +308,7 @@ def test_snapshot_expires_after_the_documented_ttl(monkeypatch, member, engine):
     from datetime import datetime, timedelta, timezone as dt_timezone
 
     old = (datetime.now(dt_timezone.utc) - timedelta(hours=25)).isoformat()
-    key = f"{snapshot.SNAPSHOT_CACHE_PREFIX}{first['snapshot_id']}"
+    key = snapshot._cache_key(first["snapshot_id"], str(user.id))
     raw = json.loads(cache.get(key))
     raw["created_at"] = old
     cache.set(key, json.dumps(raw))
@@ -247,6 +341,7 @@ def test_cascade_path_serves_probabilities_without_crashing(monkeypatch,
     engine = CascadeEngine([title.to_record() for title in catalogue])
     monkeypatch.setattr(service, "_load_engine", lambda: engine)
     monkeypatch.setattr(service.graph, "engagement_title_ids", lambda uid: set())
+    monkeypatch.setattr(service.graph, "has_interaction_history", lambda uid: True)
     monkeypatch.setattr(service, "recent_title_ids", lambda uid: set())
 
     response = api.get("/api/recommendations/")
@@ -265,6 +360,7 @@ def test_stage1_only_path_is_labelled(monkeypatch, catalogue, member):
     engine = FakeEngine([title.to_record() for title in catalogue])
     monkeypatch.setattr(service, "_load_engine", lambda: engine)
     monkeypatch.setattr(service.graph, "engagement_title_ids", lambda uid: set())
+    monkeypatch.setattr(service.graph, "has_interaction_history", lambda uid: True)
     monkeypatch.setattr(service, "recent_title_ids", lambda uid: set())
 
     response = api.get("/api/recommendations/")

@@ -50,6 +50,7 @@ BOLT_WAIT_SECONDS = 180
 DJANGO_TERM_GRACE = 10
 NEO4J_TERM_GRACE = 30
 IDLE_TICK_SECONDS = 60
+AUDIT_TICK_SECONDS = 24 * 60 * 60
 
 NEO4J_HOME = Path("/opt/neo4j")
 NEO4J_DATA = Path("/var/lib/bbchi/neo4j/data")
@@ -110,6 +111,10 @@ def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     # approved static-file server (C-094); leaving it to `.env` would silently
     # ship a deployment with no CSS, JS or fonts.
     env.setdefault("BBCHI_WHITENOISE", "1")
+    # Django children started by the supervisor perform the graph schema
+    # check during app initialisation.  SQLite-only unit/dev processes can
+    # explicitly opt out with BBCHI_REQUIRE_GRAPH_STARTUP=0.
+    env.setdefault("BBCHI_REQUIRE_GRAPH_STARTUP", "1")
     if extra:
         env.update(extra)
     return env
@@ -349,6 +354,21 @@ def purge_expired_archives() -> None:
         log("WARN", "cleanup", f"archive cleanup skipped: {type(exc).__name__}")
 
 
+def purge_expired_audit_rows() -> None:
+    """Run the 90-day audit purge without exposing database contents."""
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed argv
+            [python_bin(), "scripts/purge_audit.py"],
+            cwd="/app",
+            env=child_env({"BBCHI_REQUIRE_GRAPH_STARTUP": "0"}),
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        if result.returncode != 0:
+            log("WARN", "cleanup", f"audit purge exited {result.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log("WARN", "cleanup", f"audit purge skipped: {type(exc).__name__}")
+
+
 def on_signal(signum: int, _frame) -> None:
     global _shutting_down
     _shutting_down = True
@@ -409,6 +429,8 @@ def main() -> int:
         stop(graph, "neo4j", NEO4J_TERM_GRACE)
         return 1
 
+    purge_expired_audit_rows()
+
     log(
         "WARN",
         "django",
@@ -417,6 +439,7 @@ def main() -> int:
     web = start(django_command(port), "django", cwd="/app")
 
     last_tick = time.monotonic()
+    last_audit_tick = last_tick
     while True:
         if _shutting_down:
             stop(web, "django", DJANGO_TERM_GRACE)
@@ -439,6 +462,9 @@ def main() -> int:
         if time.monotonic() - last_tick >= IDLE_TICK_SECONDS:
             purge_expired_archives()
             last_tick = time.monotonic()
+        if time.monotonic() - last_audit_tick >= AUDIT_TICK_SECONDS:
+            purge_expired_audit_rows()
+            last_audit_tick = time.monotonic()
 
         time.sleep(0.5)
 

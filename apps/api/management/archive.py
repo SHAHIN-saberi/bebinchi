@@ -36,9 +36,6 @@ from django.conf import settings
 from django.db import connection
 from django.utils import timezone
 
-from apps.api.accounts.models import User
-from apps.api.comments.models import Comment
-
 logger = logging.getLogger("bbchi")
 
 FORMAT_VERSION = 1
@@ -79,36 +76,79 @@ def _copy_sqlite(destination: Path) -> None:
     target = sqlite3.connect(str(destination))
     try:
         source.backup(target)
+        # The backup API copies the whole database, including Django's session
+        # table.  Sessions are explicitly outside the archive (C-435); remove
+        # only the copy, never the live database.
+        from django.contrib.sessions.models import Session
+
+        session_table = Session._meta.db_table
+        has_sessions = target.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (session_table,),
+        ).fetchone()
+        if has_sessions:
+            # The table name comes from Django's own model metadata, never
+            # from archive input; quote it before using it as an identifier.
+            # DELETE alone can leave session bytes in SQLite free pages.
+            target.execute("PRAGMA secure_delete=ON")
+            target.execute(f'DELETE FROM "{session_table}"')
+            target.commit()
+            target.execute("VACUUM")
+            target.commit()
     finally:
         target.close()
         source.close()
 
 
+def _sqlite_counts(db_path: Path) -> dict[str, int]:
+    """Count SQL rows in the consistent copy, not in the live database."""
+    from apps.api.accounts.models import User
+    from apps.api.comments.models import Comment
+
+    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return {
+            key: connection.execute(f'SELECT count(*) FROM "{model._meta.db_table}"').fetchone()[0]
+            for key, model in (("accounts", User), ("comments", Comment))
+        }
+    finally:
+        connection.close()
+
+
 def _dump_graph(destination: Path) -> None:
     """Offline Neo4j Community dump (C-435).
 
-    Community cannot dump a live server; the supervisor stops the child before
-    this runs, which is why export happens inside a maintenance window.
+    Community cannot dump a live server. The caller/operator must ensure the
+    child is offline; this function does not stop it. A failed dump leaves the
+    maintenance window raised rather than producing a marker-only archive.
     """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    binary = shutil.which("neo4j-admin")
+    if binary is None and Path("/opt/neo4j/bin/neo4j-admin").is_file():
+        binary = "/opt/neo4j/bin/neo4j-admin"
+    if binary is None:
+        # An archive without its graph is not a full-data archive.  Never
+        # turn a missing helper into a successful archive with a marker file.
+        raise ArchiveError("neo4j-admin is required for a complete graph archive")
     try:
         subprocess.run(
             [
-                "neo4j-admin", "database", "dump", "neo4j",
+                binary, "database", "dump", "neo4j",
                 f"--to-path={destination.parent}", "--overwrite-destination=true",
             ],
             check=True, capture_output=True, timeout=600,
         )
-    except FileNotFoundError:
-        # No Neo4j binary in this environment (development/test): record the
-        # absence rather than writing an empty dump that restore would trust.
-        (destination.parent / "GRAPH_DUMP_SKIPPED.txt").write_text(
-            "neo4j-admin not available; graph intentionally omitted\n",
-            encoding="utf-8",
-        )
+    except FileNotFoundError as exc:
+        raise ArchiveError("neo4j-admin could not be executed") from exc
     except subprocess.CalledProcessError as exc:      # pragma: no cover - ops
         raise ArchiveError(
             f"neo4j-admin dump failed: {exc.stderr.decode(errors='replace')[:200]}"
         ) from exc
+    if not destination.is_file():
+        candidates = sorted(destination.parent.glob("*.dump"))
+        if len(candidates) != 1:
+            raise ArchiveError("neo4j-admin did not produce the expected graph dump")
+        candidates[0].replace(destination)
 
 
 def _copy_photos(destination: Path) -> None:
@@ -119,21 +159,21 @@ def _copy_photos(destination: Path) -> None:
     shutil.copytree(source, destination, dirs_exist_ok=True)
 
 
-def create_archive(actor) -> dict:
-    """Build the archive; returns the manifest summary used by the API."""
+def create_archive(actor, keep_maintenance: bool = False) -> dict:
+    """Build the archive; returns the manifest summary used by the API/CLI."""
     archive_id = timezone.now().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
     root: Path = settings.ARCHIVE_DIR / archive_id
     root.mkdir(parents=True, exist_ok=True)
 
     _set_maintenance(True)
+    completed = False
     try:
         _copy_sqlite(root / "db" / "db.sqlite3")
         _dump_graph(root / "graph" / "neo4j.dump")
         _copy_photos(root / "photos")
 
         counts = {
-            "accounts": User.objects.count(),
-            "comments": Comment.objects.count(),
+            **_sqlite_counts(root / "db" / "db.sqlite3"),
             "photos": sum(1 for _ in (root / "photos").rglob("*") if _.is_file()),
         }
         entries = []
@@ -165,20 +205,26 @@ def create_archive(actor) -> dict:
         digest, size = _sha256(tar_path)
         summary = {
             "archive_id": archive_id,
+            "path": str(tar_path),
             "bytes": size,
             "sha256": digest,
+            "counts": counts,
             "expires_in_seconds": settings.ARCHIVE_TTL_SECONDS,
         }
         (settings.ARCHIVE_DIR / f"{archive_id}.json").write_text(
             json.dumps(summary, ensure_ascii=False), encoding="utf-8"
         )
+        completed = True
     finally:
-        # The flag is cleared only when both stores answered a readiness probe;
-        # a failure above leaves it set so writes stay paused (§16.3).
-        from apps.api.common import neo4j
+        # Never clear the write window after a failed export.  A successful
+        # export clears it only when the graph is reachable again; if the dump
+        # required an offline graph, the operator restarts it and clears the
+        # window after the readiness probe instead.
+        if completed and not keep_maintenance:
+            from apps.api.common import neo4j
 
-        if neo4j.ping():
-            _set_maintenance(False)
+            if neo4j.ping():
+                _set_maintenance(False)
 
     return summary
 

@@ -4,11 +4,10 @@
     python scripts/prepare_movielens.py --ratings data/raw/ml-25m/ratings.csv \
         --out data/raw/interactions.csv
 
-The mapping is the approved one (§16.12): a rating of **6 or more** is a
-positive signal (`1.0`), **4 or less** is negative (`-1.0`), and 5 is neutral
-and dropped. MovieLens uses a 0.5–5.0 half-star scale, so it is stretched onto
-the project's 1–10 scale first; without that stretch every 5-star rating would
-be 5/10 and nothing would clear the positive threshold.
+The mapping is the approved one (§16.7/§16.12): first convert the 0.5–5.0
+MovieLens scale with ``(r - 0.5) * 10 / 4.5`` (0–10), then apply the approved
+thresholds: converted value **6 or more** is positive (`1.0`), **4 or less**
+is negative (`-1.0`), and values between them are neutral and dropped.
 
 MovieLens ids are used as training-only user keys — the file carries no
 account data, and no served user is ever matched to one (see
@@ -25,19 +24,23 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-#: 0.5–5.0 stars -> 1–10. A half star is 1, five stars is 10.
-STAR_TO_TEN = 2.0
+#: C-153: 0.5–5.0 stars -> 0–10, preserving the source scale's endpoints.
 POSITIVE_AT = 6.0
 NEGATIVE_AT = 4.0
 
 
+def movie_lens_to_ten(stars: float) -> float:
+    """Convert a MovieLens rating without writing back to the source row."""
+    return (stars - 0.5) * 10.0 / 4.5
+
+
 def project_weight(stars: float) -> float | None:
-    scaled = stars * STAR_TO_TEN
+    scaled = movie_lens_to_ten(stars)
     if scaled >= POSITIVE_AT:
         return 1.0
     if scaled <= NEGATIVE_AT:
         return -1.0
-    return None                      # 4.5 stars -> 5.0 is deliberately neutral
+    return None                      # converted 4 < value < 6 is neutral
 
 
 def _imdb_key(value: str | None) -> str | None:
@@ -74,6 +77,24 @@ def build_crosswalk(catalogue_path: Path, links_path: Path) -> tuple[dict[str, s
                 tmdb_to_titles.setdefault(key, set()).add(title_id)
         if record.get("movielens_id"):
             direct.setdefault(str(record["movielens_id"]), set()).add(title_id)
+        # Canonical importer records keep source IDs on aliases rather than
+        # duplicate top-level fields.  Read those aliases as well; never use
+        # the Wikidata QID as a MovieLens movie ID.
+        for alias in record.get("aliases") or []:
+            source = str(alias.get("source") or "")
+            value = alias.get("source_id")
+            if value is None:
+                continue
+            if source == "movielens":
+                direct.setdefault(str(value), set()).add(title_id)
+            elif source == "imdb":
+                key = _imdb_key(str(value))
+                if key:
+                    imdb_to_titles.setdefault(key, set()).add(title_id)
+            elif source == "tmdb":
+                key = _tmdb_key(str(value))
+                if key:
+                    tmdb_to_titles.setdefault(key, set()).add(title_id)
 
     crosswalk: dict[str, str] = {}
     conflicts = 0
@@ -153,9 +174,22 @@ def main(argv: list[str] | None = None) -> int:
         import json
 
         for record in json.loads(args.catalogue.read_text(encoding="utf-8")):
-            source_id = record.get("movielens_id")
-            if source_id:
-                crosswalk[str(source_id)] = str(record["id"])
+            source_ids = []
+            if record.get("movielens_id"):
+                source_ids.append(str(record["movielens_id"]))
+            source_ids.extend(
+                str(alias.get("source_id"))
+                for alias in (record.get("aliases") or [])
+                if alias.get("source") == "movielens" and alias.get("source_id") is not None
+            )
+            for source_id in source_ids:
+                # Ambiguous direct aliases fail closed instead of selecting a
+                # title arbitrarily.
+                previous = crosswalk.get(source_id)
+                if previous is not None and previous != str(record["id"]):
+                    crosswalk[source_id] = ""
+                elif previous != "":
+                    crosswalk[source_id] = str(record["id"])
 
     positives: dict[str, list[str]] = {}
     negatives: dict[str, list[str]] = {}

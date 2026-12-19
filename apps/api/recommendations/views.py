@@ -40,8 +40,11 @@ from .snapshot import (
     BATCH_SIZE,
     SnapshotExpired,
     build_snapshot,
+    current_snapshot,
     load,
+    mark_served,
     max_band_for_age,
+    remember_shown,
 )
 
 THROTTLE_LIMIT = 60
@@ -66,6 +69,10 @@ class RecommendationView(APIView):
     permission_classes = [IsAuthenticatedOptIn]
 
     def get(self, request):
+        # The kill switch applies to both a fresh request and a cursor
+        # continuation; no model or snapshot work may happen while disabled.
+        if not settings.RECOMMENDER_ENABLED:
+            raise ApiError(MSG_RECOMMENDER_NOT_READY, status.HTTP_503_SERVICE_UNAVAILABLE)
         try:
             _enforce_throttle(str(request.user.id))
         except RecommendationThrottled:
@@ -83,23 +90,35 @@ class RecommendationView(APIView):
 
     # -- first batch --------------------------------------------------------
     def _first(self, request):
-        try:
-            items, model_version, fallback = service.build_for_user(request.user)
-        except service.RecommenderNotReady:
-            raise ApiError(MSG_RECOMMENDER_NOT_READY, status.HTTP_503_SERVICE_UNAVAILABLE)
-        except graph.GraphUnavailable:
-            raise ApiError(MSG_RECOMMENDER_NOT_READY, status.HTTP_503_SERVICE_UNAVAILABLE)
+        user_id = str(request.user.id)
+        snapshot = current_snapshot(user_id)
+        if snapshot is None:
+            try:
+                items, model_version, fallback = service.build_for_user(request.user)
+            except service.RecommenderNotReady:
+                raise ApiError(MSG_RECOMMENDER_NOT_READY, status.HTTP_503_SERVICE_UNAVAILABLE)
+            except graph.GraphUnavailable:
+                raise ApiError(MSG_RECOMMENDER_NOT_READY, status.HTTP_503_SERVICE_UNAVAILABLE)
+            snapshot = build_snapshot(request.user, items, model_version, fallback)
 
-        snapshot = build_snapshot(request.user, items, model_version, fallback)
         window, has_more = snapshot.batch(0)
         exposure_id = None
         if window:
-            exposure_id = graph.create_exposure(
-                user_id=str(request.user.id),
-                snapshot_id=snapshot.id,
-                batch_index=0,
-                title_ids=[item.title_id for item in window],
-            )
+            try:
+                graph.ensure_user_node(user_id, request.user.role)
+                exposure_id = graph.create_exposure(
+                    user_id=user_id,
+                    snapshot_id=snapshot.id,
+                    batch_index=0,
+                    title_ids=[item.title_id for item in window],
+                )
+            except graph.GraphUnavailable:
+                raise ApiError(MSG_RECOMMENDER_NOT_READY, status.HTTP_503_SERVICE_UNAVAILABLE)
+            remember_shown(user_id, [item.title_id for item in window], snapshot.id)
+        # The first call is also the reload/hydration path.  Reuse an open
+        # snapshot, but advance its marker so an exhausted one is replaced on
+        # the next first-call rather than being served forever.
+        mark_served(user_id, snapshot.id, len(window))
         return Response(self._payload(snapshot, window, 0, has_more, exposure_id))
 
     # -- continuation -------------------------------------------------------
@@ -121,6 +140,7 @@ class RecommendationView(APIView):
         exposure_id = None
         if window:
             try:
+                graph.ensure_user_node(str(request.user.id), request.user.role)
                 exposure_id = graph.create_exposure(
                     user_id=str(request.user.id),
                     snapshot_id=snapshot.id,
@@ -128,7 +148,11 @@ class RecommendationView(APIView):
                     title_ids=[item.title_id for item in window],
                 )
             except graph.GraphUnavailable:
-                exposure_id = None
+                raise ApiError(MSG_RECOMMENDER_NOT_READY, status.HTTP_503_SERVICE_UNAVAILABLE)
+            remember_shown(
+                str(request.user.id), [item.title_id for item in window], snapshot.id
+            )
+        mark_served(str(request.user.id), snapshot.id, offset + len(window))
         return Response(self._payload(snapshot, window, offset, has_more, exposure_id))
 
     # -- shared payload -----------------------------------------------------

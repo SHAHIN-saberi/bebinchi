@@ -13,12 +13,15 @@ What happens, in order:
    reads keep working;
 2. SQLite is copied with `sqlite3.Connection.backup()` — transactionally
    consistent, and the only primitive that is safe under WAL;
-3. the Neo4j child is stopped and `neo4j-admin database dump` runs, because
-   Community requires an offline dump;
+3. `neo4j-admin database dump` is attempted, because Community requires an
+   offline dump; stopping the child is an operator responsibility and the
+   real offline procedure remains unverified here;
 4. the photo directory is copied file by file;
 5. `manifest.json` is written **last**, listing every entry with its size and
    SHA-256, so a truncated archive cannot look complete;
-6. the flag is cleared again, unless `--keep-maintenance` was passed.
+6. after a completed export, the flag is cleared only if the graph answers a
+   readiness ping; `--keep-maintenance` always leaves it raised. A failed
+   export also leaves it raised.
 
 The archive lives under `/var/lib/bbchi/archives/<id>/` and is **not** on a
 volume: copy it out before the one-hour cleanup, or it is gone (C-438).
@@ -36,13 +39,13 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "apps" / "api"))
+sys.path.insert(0, str(REPO_ROOT))
 
 
 def _bootstrap():
     import os
 
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "apps.api.config.settings")
     import django
 
     django.setup()
@@ -72,13 +75,12 @@ def main(argv: list[str] | None = None) -> int:
     from apps.api.management import archive
 
     try:
-        summary = archive.create_archive(args.actor)
+        summary = archive.create_archive(
+            args.actor, keep_maintenance=args.keep_maintenance
+        )
     except archive.ArchiveError as exc:
         print(f"export failed: {exc}", file=sys.stderr)
         return 1
-
-    if args.keep_maintenance:
-        archive._set_maintenance(True)
 
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))

@@ -147,6 +147,7 @@ class FakeGraph:
     def create_exposure(self, user_id, snapshot_id, batch_index, title_ids, surface="recommendations"):
         exposure_id = str(uuid.uuid4())
         self.exposures[exposure_id] = {
+            "user_id": str(user_id),
             "snapshot_id": snapshot_id,
             "positions": {title_id: index for index, title_id in enumerate(title_ids)},
             "batch_index": batch_index,
@@ -157,8 +158,17 @@ class FakeGraph:
         from apps.api.interactions import graph as graph_module
 
         for payload in payloads:
-            if payload.exposure_id and payload.exposure_id in self.exposures:
-                positions = self.exposures[payload.exposure_id]["positions"]
+            if payload.title_id not in self.titles:
+                raise graph_module.GraphWriteError(
+                    "title_id", "این اثر در کاتالوگ نیست."
+                )
+            if payload.exposure_id:
+                exposure = self.exposures.get(payload.exposure_id)
+                if exposure is None or exposure["user_id"] != str(user_id):
+                    raise graph_module.GraphWriteError(
+                        "exposure_id", "این رویداد به نمایش انتخاب‌شده مربوط نیست."
+                    )
+                positions = exposure["positions"]
                 if payload.title_id not in positions:
                     raise graph_module.GraphWriteError(
                         "exposure_id", "این رویداد به نمایش انتخاب‌شده مربوط نیست."
@@ -199,6 +209,28 @@ class FakeGraph:
                                     "LIKED", "DISLIKED")
         }
         return rated | engaged
+
+    def has_interaction_history(self, user_id):
+        user_id = str(user_id)
+        return bool(
+            any(event["user_id"] == user_id for event in self.events)
+            or any(rating["user_id"] == user_id for rating in self.ratings)
+            or any(
+                exposure.get("user_id") == user_id
+                for exposure in self.exposures.values()
+            )
+        )
+
+    def recent_shown_title_ids(self, user_id):
+        user_id = str(user_id)
+        snapshots = {}
+        for exposure in self.exposures.values():
+            if exposure.get("user_id") == user_id:
+                snapshots.setdefault(exposure["snapshot_id"], set()).update(
+                    exposure["positions"]
+                )
+        recent = list(snapshots)[-3:]
+        return {title_id for key in recent for title_id in snapshots[key]}
 
     def ensure_user_node(self, user_id, role):
         return None

@@ -23,17 +23,17 @@ Design closed on 2026-12-02: 0 V1-blocking OPENs, 3 deferred post-V1 (branding, 
 
 | Layer | State |
 |---|---|
-| Backend (Django + DRF) | implemented; 173 tests green with LightFM installed, 171 + 1 skip without it |
-| Frontend (React 19 + Vite + Tailwind 4) | implemented, RTL, self-hosted Vazirmatn; 54 unit + 18 component tests green |
-| Deploy (one image, PID-1 supervisor, Compose) | written; the Neo4j password bootstrap, static-file pipeline and `.dockerignore` were corrected and the static pipeline was verified end-to-end against WhiteNoise. The image itself is **not yet built** — the authoring environment has no Docker daemon, so the Dockerfile is unexecuted |
-| Model pipeline | importer, MovieLens converter, stage-1 trainer and stage-2 head all written and **verified end-to-end** with a real fitted LightFM model; `models/` is not committed, so a clone still answers the approved 503 until you run section 7 |
-| E2E (Playwright, `tests/run-e2e.mjs`) | not written |
+| Backend (Django + DRF) | contract/unit tests run in the local Python 3.11 subset; the pinned Python 3.12/LightFM runtime is not validated here |
+| Frontend (React 19 + Vite + Tailwind 4) | RTL and self-hosted Vazirmatn; typecheck/build and the local unit/component suites are the available checks |
+| Deploy (one image, PID-1 supervisor, Compose) | written; Docker, the combined image and real Neo4j startup have not been executed in this environment |
+| Model pipeline | importer/converter and training scaffolding exist; the heterogeneous LightGCN/BPR second stage and real trained artefacts are not yet validated |
+| E2E (Playwright, `tests/run-e2e.mjs`) | not available in this checkout; browser and real-HTTP acceptance journeys remain unrun |
 
 ## What V1 will be
 
 - One container: Django + DRF serving the built React app, plus Neo4j Community, supervised by a small standard-library PID-1 script.
-- Catalogue: 1,784 Wikidata works with mapped media type, genres, moods, and age bands; MovieLens 25M and anime ratings used as training data only.
-- Two-stage recommender, full-catalogue offline evaluation with bootstrap confidence intervals, ten-item infinite-scroll batches over an immutable snapshot.
+- Catalogue: import the supplied Wikidata snapshot without inventing missing media types, genres, moods or age bands; MovieLens 25M and anime ratings are training data only. The supplied checkout contains 1,783 rows and 17 multi-type rows, so those source facts must be reconciled with the design's 1,784/16 before the coverage claim is made.
+- Target: two-stage heterogeneous propagation plus BPR, full-catalogue offline evaluation with bootstrap confidence intervals, and ten-item infinite-scroll batches over an immutable snapshot. The target evaluation and model artifacts are not claimed until measured.
 - Accounts with consent-gated personalisation, ratings, behavioural events, comments and moderation, profile photos, and a manual archive/restore.
 
 ## Run
@@ -75,18 +75,19 @@ out with CRLF fails with `bad interpreter: /bin/bash^M`.
 ## Tests
 
 ```bash
-# backend/API + supervisor + scripts + ML path: 285 (+1 skipped without LightFM)
-BBCHI_ALLOW_INSECURE_DEV=1 python -m pytest tests -q
+# backend/API + supervisor + scripts + available ML tests
+# Use the same test-only BBCHI_* values as conftest.py; do not disable startup checks.
+PYTHONPATH=. python -m pytest tests -q
 
-# frontend: 54 unit + 18 component tests
+# frontend unit/component suites
 ./tests/web/run.sh
 
 # type-check and build
 cd apps/web && npm run typecheck && npm run build
 ```
 
-`BBCHI_ALLOW_INSECURE_DEV=1` is needed only outside the container, where the
-settings refuse to start with a development secret or an insecure cookie.
+Tests supply synthetic secrets through `conftest.py`. Do not add an insecure
+startup bypass: production settings reject development secrets and unsafe cookies.
 
 ## Source terms
 

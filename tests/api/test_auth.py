@@ -126,6 +126,21 @@ def test_logout_returns_204_and_ends_the_session(api, opted_in):
     assert api.get(reverse("auth:me")).status_code == 403
 
 
+def test_registration_starts_the_absolute_session_window(api, opted_in):
+    api, _ = opted_in
+    assert api.inner.session.get("_bbchi_session_created_at")
+
+
+def test_absolute_session_expiry_revokes_authentication(api, opted_in):
+    api, _ = opted_in
+    session = api.inner.session
+    session["_bbchi_session_created_at"] = (
+        timezone.now() - timedelta(days=31)
+    ).isoformat()
+    session.save()
+    assert api.get(reverse("auth:me")).status_code == 403
+
+
 # ---------------------------------------------------------------------------
 # Throttles (C-394–C-432)
 # ---------------------------------------------------------------------------
@@ -244,6 +259,21 @@ def test_twenty_failed_registrations_from_one_ip_block_the_twenty_first(api):
     blocked = register(api, email="taken@example.com")
     assert blocked.status_code == 429
     assert blocked["X-RateLimit-Limit"] == "20"
+
+
+@pytest.mark.django_db
+def test_login_ip_scope_uses_its_own_sixty_attempt_limit(api):
+    """Different email scopes must not inherit the 15-per-email threshold."""
+    for index in range(60):
+        response = api.post(reverse("auth:login"), {
+            "email": f"nobody-{index}@example.com", "password": "wrong-password-here",
+        })
+        assert response.status_code == 400
+    blocked = api.post(reverse("auth:login"), {
+        "email": "one-more@example.com", "password": "wrong-password-here",
+    })
+    assert blocked.status_code == 429
+    assert blocked["X-RateLimit-Limit"] == "60"
 
 
 # ---------------------------------------------------------------------------

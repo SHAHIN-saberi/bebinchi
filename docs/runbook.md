@@ -443,9 +443,10 @@ docker compose -f infra/compose/compose.yaml exec app \
 # 3. copy the archive out of the container before it is cleaned up
 docker compose -f infra/compose/compose.yaml cp app:/var/lib/bbchi/archives ./archives
 
-# 4. reopen
+# 4. verify the export and readiness, then reopen
 docker compose -f infra/compose/compose.yaml exec app \
-  python apps/api/manage.py maintenance off
+  python apps/api/manage.py maintenance status
+# `maintenance off` currently only writes the flag; readiness must be checked separately.
 ```
 
 - The archive is staged under `/var/lib/bbchi/archives/<id>/`; the directory is
@@ -455,33 +456,44 @@ docker compose -f infra/compose/compose.yaml exec app \
   `GET /api/management/archive/{id}/`, which is the only route that reaches
   the staging area.
 - `manifest.json` is written last and lists every entry with `path`, `bytes`
-  and `sha256`, plus `format_version`, `created_at_utc`, `app_version` and
-  counts. A restore validates **every** digest before touching data; one
-  mismatch rejects the whole archive with no partial write.
-- The archive never contains `BBCHI_SECRET_KEY`, the Neo4j password, database
-  users/sessions, or session rows (C-435).
+  and `sha256`, plus `format_version`, `archive_id` and SQLite/photo counts.
+  A restore validates **every** digest and SQLite row count before touching
+  data; one mismatch rejects the whole archive with no partial write.
+- The archive contains no `BBCHI_SECRET_KEY`, Neo4j password or Django session
+  rows (C-435). SQL session rows are removed from the SQLite **copy**, never
+  from the live database.
+- **Graph and merge limitation:** the exporter attempts an offline Neo4j dump,
+  but the restore path currently swaps only SQLite/photos. It does not load
+  the graph dump or verify post-load graph counts. The C-388 account/comment/
+  rating/event merge rules are also not implemented; this is not a complete
+  restore. A real offline dump/load remains unvalidated.
 
 ### Restoring
 
 ```bash
-# 1. validate + swap SQLite and photos; the archive id is the tar's stem
+# 1. validate + swap SQLite and photos; the archive id is the tar's stem.
+#    Missing archived account ids require both the global and per-account
+#    deletion confirmations; use the management API for that typed flow.
 docker compose -f infra/compose/compose.yaml exec app \
   python scripts/restore_archive.py 20261202T160000Z-a1b2c3
 
-# 2. reload the graph: the restore leaves the maintenance flag raised and needs
-#    the Neo4j child stopped, which happens during a container restart
-docker compose -f infra/compose/compose.yaml restart app
+# 2. Graph restore is NOT implemented by this command. It leaves the
+#    maintenance flag raised; do not reopen writes expecting a restored graph.
+#    An offline neo4j-admin dump/load and post-load counts still need implementation.
 
-# 3. clear the write window only once readiness reports both stores healthy
+# 3. Inspect status, but do NOT run `maintenance off` for a complete restore
+#    until graph loading and post-load counts are implemented and readiness is
+#    genuinely healthy. The flag command alone does not enforce readiness.
 docker compose -f infra/compose/compose.yaml exec app \
   python apps/api/manage.py maintenance status
-docker compose -f infra/compose/compose.yaml exec app \
-  python apps/api/manage.py maintenance off
 ```
 
-`restore_archive.py` refuses an archive whose manifest does not validate and
-prints the failing entry. It also keeps a copy of the replaced database as
-`db.sqlite3.pre-restore.sqlite3`, so a bad restore is not a one-way door.
+`restore_archive.py` refuses an archive whose manifest, entries, digests,
+SQLite counts or account-deletion confirmations do not validate. It also keeps
+a copy of the replaced database as `db.sqlite3.pre-restore.sqlite3`. Validation
+happens before the live database or photo directory is changed. Validation
+refusals before the window starts leave its previous state unchanged; an
+export failure or a failure after the window starts leaves maintenance raised.
 
 After a restore from a database created with a **different** `BBCHI_SECRET_KEY`,
 password hashes still verify (Django hashes are key-independent) but every
@@ -672,10 +684,11 @@ recommendation request.
 ## 9. Tests
 
 ```bash
-# backend/API contract tests (102 + 9 tests)
-BBCHI_ALLOW_INSECURE_DEV=1 python -m pytest tests/api -q
+# backend/API + available infrastructure/ML tests; synthetic test secrets only
+# PYTHONPATH=. is sufficient when conftest.py supplies the test-only BBCHI_* values.
+PYTHONPATH=. python -m pytest tests/api -q
 
-# frontend suites: 54 pure-logic + 18 component tests (node:test + tsx + JSDOM)
+# frontend suites (run them to get the current counts; do not treat these as E2E)
 ./tests/web/run.sh            # both layers
 ./tests/web/run.sh unit       # pure logic only
 ./tests/web/run.sh components # React DOM only

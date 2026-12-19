@@ -82,7 +82,7 @@ class ModerationQueueRowSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_author_display_name(self, obj) -> str:
-        return obj.author.public_display_name
+        return obj.author.public_display_name if obj.author is not None else "کاربر"
 
 
 class ModerationDecisionSerializer(serializers.Serializer):
