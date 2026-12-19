@@ -49,6 +49,7 @@ def candidate(title_id: str, score: float, rank: int, **kwargs) -> Candidate:
         mood_keys=kwargs.get("mood_keys", []),
         age_band=kwargs.get("age_band", "12+"),
         gcn_affinity=kwargs.get("gcn_affinity", 0.0),
+        moods=kwargs.get("moods", {}),
     )
 
 
@@ -105,9 +106,9 @@ def test_rerank_feeds_the_four_approved_features_in_order():
     head = FakeHead([0.0, 0.0, 0.0, 0.0])
     pool = [
         candidate("t1", 1.0, 0, genre_keys=["drama"], mood_keys=["tense"],
-                  gcn_affinity=1.0),
+                  moods={"tense": 5}, gcn_affinity=1.0),
         candidate("t2", 0.0, 1, genre_keys=["crime"], mood_keys=["warm"],
-                  gcn_affinity=0.0),
+                  moods={"warm": 5}, gcn_affinity=0.0),
     ]
     rerank_candidates(
         head, "user", pool,
@@ -119,6 +120,14 @@ def test_rerank_feeds_the_four_approved_features_in_order():
     assert first[0] == 1.0 and first[1] == 1.0
     assert first[2] == 1.0                      # drama ∩ drama / union
     assert first[3] == pytest.approx(1.0)       # same mood, same-ish value
+
+
+def test_rerank_rejects_a_missing_affinity_instead_of_using_zero():
+    head = FakeHead([1.0, 1.0, 1.0, 1.0])
+    pool = [candidate("t1", 1.0, 0)]
+    pool[0].gcn_affinity = None
+    with pytest.raises(ValueError, match="genuine LightGCN affinity"):
+        rerank_candidates(head, "user", pool)
 
 
 def test_rerank_of_an_empty_pool_is_empty_and_calls_nothing():
@@ -224,8 +233,9 @@ def test_taste_keeps_positively_rated_titles_and_drops_disliked_ones():
     taste = build_taste("user", graph_module=FakeGraph(session))
     # comedy only arrived through the disliked title.
     assert taste.genres == ["crime", "drama"]
-    # mood value = mean intensity of the engaged titles carrying it.
-    assert taste.moods == {"tense": 7}
+    # Stage 2 uses bucket centres: 8 -> high/8 and 6 -> mid/5; their mean
+    # is 6.5, which follows the existing Python round-half-even convention.
+    assert taste.moods == {"tense": 6}
 
 
 def test_taste_is_empty_without_any_positive_signal():

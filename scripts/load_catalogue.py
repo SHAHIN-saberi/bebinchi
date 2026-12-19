@@ -94,29 +94,53 @@ def _credits(record: dict) -> list[dict]:
 
 
 def _aliases(record: dict) -> list[dict]:
+    """Materialize every supported external identifier exactly once.
+
+    Imported records normally already have ``aliases``, but reviewed and
+    hand-authored catalogues may instead contain scalar ``<source>_id`` or
+    plural ``<source>_ids`` fields.  The loader must not silently drop those
+    identifiers when it creates ``ExternalAlias`` nodes.
+    """
     aliases: list[dict] = []
     seen: set[tuple[str, str]] = set()
-    for alias in record.get("aliases") or []:
-        source = alias.get("source")
-        source_id = alias.get("source_id")
+
+    def add(source, source_id, match_method: str) -> None:
         if not source or source_id is None or not str(source_id):
-            continue
+            return
         key = (str(source), str(source_id))
         if key in seen:
-            continue
+            return
         seen.add(key)
         aliases.append({
             "source": key[0],
             "source_id": key[1],
-            "match_method": alias.get("match_method") or (
-                "exact_id" if key[0] == "wikidata" else "reviewed"
-            ),
+            "match_method": match_method,
         })
-    if not aliases and record.get("source_id"):
-        aliases.append({
-            "source": "wikidata", "source_id": str(record["source_id"]),
-            "match_method": "exact_id",
-        })
+
+    for alias in record.get("aliases") or []:
+        source = alias.get("source")
+        source_id = alias.get("source_id")
+        default_method = "exact_id" if source == "wikidata" else "reviewed"
+        add(source, source_id, alias.get("match_method") or default_method)
+
+    # The legacy source_id is a Wikidata QID, not a reason to discard other
+    # aliases when both representations occur in the same record.
+    if record.get("source_id"):
+        add("wikidata", record["source_id"], "exact_id")
+
+    for source in ("imdb", "tmdb", "movielens", "myanimelist", "anilist", "tvmaze"):
+        scalar = record.get(f"{source}_id")
+        if scalar not in (None, ""):
+            add(source, scalar, "reviewed")
+        plural = record.get(f"{source}_ids")
+        if isinstance(plural, (list, tuple, set)):
+            values = sorted((str(value) for value in plural if value not in (None, "")))
+        elif plural not in (None, ""):
+            values = [str(plural)]
+        else:
+            values = []
+        for value in values:
+            add(source, value, "exact_id")
     return aliases
 
 

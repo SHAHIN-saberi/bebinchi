@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from django.conf import settings
@@ -42,8 +42,16 @@ class Candidate:
     genre_keys: list[str]
     mood_keys: list[str]
     age_band: str | None
-    gcn_affinity: float = 0.0
+    # ``None`` means that no graph model supplied a genuine affinity.  It is
+    # deliberately not zero: zero is a possible dot product, but also a
+    # placeholder that would silently turn a missing Stage-2 model into a
+    # apparently valid cascade feature.
+    gcn_affinity: float | None = None
     probability: float | None = None
+    # Stage-2 mood values are the centres of the same buckets used by the
+    # Stage-1 feature strings.  Missing/unassessed intensities are omitted,
+    # never replaced with an invented neutral value.
+    moods: dict[str, int] = field(default_factory=dict)
 
 
 class Engine:

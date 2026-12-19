@@ -69,8 +69,16 @@ def test_end_to_end_writes_a_trainable_file(tmp_path: Path, converter) -> None:
         (1, 10, 5.0), (1, 11, 1.0), (1, 12, 2.5),
         (2, 10, 4.0),
     ])
+    catalogue = tmp_path / "catalogue.json"
+    import json
+    catalogue.write_text(json.dumps([
+        {"id": "10", "movielens_id": "10"},
+        {"id": "11", "movielens_id": "11"},
+        {"id": "12", "movielens_id": "12"},
+    ]), encoding="utf-8")
     out = tmp_path / "interactions.csv"
-    assert converter.main(["--ratings", str(ratings), "--out", str(out)]) == 0
+    assert converter.main(["--ratings", str(ratings), "--out", str(out),
+                           "--catalogue", str(catalogue)]) == 0
 
     rows = list(csv.DictReader(out.open(encoding="utf-8")))
     assert {row["user_id"] for row in rows} == {"ml-1", "ml-2"}
@@ -78,12 +86,41 @@ def test_end_to_end_writes_a_trainable_file(tmp_path: Path, converter) -> None:
     assert weights == {1.0, -1.0}
     # 2.5 stars is neutral and must not appear at all.
     assert not any(row["title_id"] == "12" for row in rows)
+    assert {row["source"] for row in rows} == {"movielens"}
+    assert all(row["ts_utc"].endswith("Z") for row in rows)
+
+
+def test_plural_movie_ids_are_exact_crosswalk_keys(tmp_path: Path, converter) -> None:
+    import json
+
+    catalogue = tmp_path / "catalogue.json"
+    catalogue.write_text(json.dumps([
+        {"id": "Q100", "movielens_ids": ["10", "11"]},
+    ]), encoding="utf-8")
+    ratings = write_ratings(tmp_path / "r.csv", [(1, 10, 5.0), (2, 11, 1.0)])
+    out = tmp_path / "i.csv"
+    assert converter.main(["--ratings", str(ratings), "--out", str(out),
+                           "--catalogue", str(catalogue)]) == 0
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert {row["title_id"] for row in rows} == {"Q100"}
+    assert len(rows) == 2
+
+
+def test_raw_movie_ids_are_not_used_without_a_verified_catalogue(tmp_path: Path, converter) -> None:
+    ratings = write_ratings(tmp_path / "r.csv", [(1, 10, 5.0)])
+    out = tmp_path / "i.csv"
+    assert converter.main(["--ratings", str(ratings), "--out", str(out)]) == 1
+    assert not out.exists()
 
 
 def test_duplicate_pairs_are_collapsed(tmp_path: Path, converter) -> None:
     ratings = write_ratings(tmp_path / "r.csv", [(1, 10, 5.0), (1, 10, 5.0)])
+    catalogue = tmp_path / "catalogue.json"
+    import json
+    catalogue.write_text(json.dumps([{"id": "Q10", "movielens_id": "10"}]), encoding="utf-8")
     out = tmp_path / "i.csv"
-    converter.main(["--ratings", str(ratings), "--out", str(out)])
+    converter.main(["--ratings", str(ratings), "--out", str(out),
+                    "--catalogue", str(catalogue)])
     rows = list(csv.DictReader(out.open(encoding="utf-8")))
     assert len(rows) == 1
 
@@ -103,12 +140,12 @@ def test_crosswalk_maps_movie_ids_to_catalogue_qids(tmp_path: Path, converter) -
     assert [row["title_id"] for row in rows] == ["Q100"]
 
 
-def test_movie_links_crosswalk_maps_only_exact_external_ids(tmp_path: Path, converter) -> None:
+def test_movie_links_crosswalk_maps_only_exact_movielens_ids(tmp_path: Path, converter) -> None:
     import json
 
     catalogue = tmp_path / "catalogue.json"
     catalogue.write_text(json.dumps([
-        {"id": "Q100", "imdb_ids": ["tt0012345"], "tmdb_ids": ["100"]},
+        {"id": "Q100", "movielens_id": "10", "imdb_ids": ["tt0012345"], "tmdb_ids": ["100"]},
     ]), encoding="utf-8")
     links = tmp_path / "links.csv"
     links.write_text(
@@ -125,7 +162,7 @@ def test_movie_links_crosswalk_maps_only_exact_external_ids(tmp_path: Path, conv
     assert [row["title_id"] for row in rows] == ["Q100"]
 
 
-def test_movie_links_reject_disagreement_between_external_ids(tmp_path: Path, converter) -> None:
+def test_imdb_and_tmdb_are_not_crosswalk_fallbacks(tmp_path: Path, converter) -> None:
     import json
 
     catalogue = tmp_path / "catalogue.json"
@@ -137,7 +174,7 @@ def test_movie_links_reject_disagreement_between_external_ids(tmp_path: Path, co
     links.write_text("movieId,imdbId,tmdbId\n10,1,22\n", encoding="utf-8")
     crosswalk, conflicts = converter.build_crosswalk(catalogue, links)
     assert crosswalk == {}
-    assert conflicts == 1
+    assert conflicts == 0
 
 
 def test_links_crosswalk_fails_closed_when_no_title_matches(tmp_path: Path, converter) -> None:

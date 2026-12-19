@@ -15,10 +15,11 @@ liked.
 
 The mood intensities are a compromise that is written down rather than hidden:
 titles carry 0–10 mood intensities (§16.6), users do not rate moods directly.
-A user's mood value for a mood they have engaged with is the **mean intensity
-of that mood across their engaged titles**, rounded to an integer, so
-`mood_alignment` measures "how much of this mood do the user's own titles
-carry" rather than an invented preference.
+A user's mood value for a mood they have engaged with is the **mean of the
+shared Stage-2 bucket values across their engaged titles**, rounded to an
+integer, so `mood_alignment` measures "how much of this mood do the user's own
+titles carry" rather than an invented preference.  The same conversion is used
+by offline training and evaluation.
 
 Everything here is a single graph round-trip; a failure degrades the two
 features to neutral (`0.0`) rather than failing the recommendation request,
@@ -29,6 +30,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+
+from .mood_features import average_moods, title_moods
 
 logger = logging.getLogger("bbchi")
 
@@ -131,20 +134,21 @@ def build_taste(user_id: str, graph_module=None) -> UserTaste:
                 row["genre"] for row in session.run(_GENRE_QUERY, title_ids=title_ids)
                 if row.get("genre")
             }
-            mood_values: dict[str, list[int]] = {}
+            by_title: dict[str, dict[str, int]] = {}
             for row in session.run(_MOOD_QUERY, title_ids=title_ids):
+                title_id = row.get("title_id")
                 mood = row.get("mood")
-                intensity = row.get("intensity")
-                if not mood or intensity is None:
-                    continue
-                mood_values.setdefault(mood, []).append(int(intensity))
+                value = title_moods([{
+                    "key": mood,
+                    "intensity": row.get("intensity"),
+                }])
+                if title_id and value:
+                    by_title.setdefault(title_id, {}).update(value)
 
-            moods = {
-                mood: round(sum(values) / len(values))
-                for mood, values in mood_values.items()
-                if values
-            }
-            return UserTaste(genres=sorted(genres), moods=moods)
+            return UserTaste(
+                genres=sorted(genres),
+                moods=average_moods(by_title.values()),
+            )
     except Exception:                            # pragma: no cover - graph down
         logger.warning("user_taste_unavailable", exc_info=True)
         return UserTaste()

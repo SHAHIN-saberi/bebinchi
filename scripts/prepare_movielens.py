@@ -12,8 +12,8 @@ is negative (`-1.0`), and values between them are neutral and dropped.
 MovieLens ids are used as training-only user keys — the file carries no
 account data, and no served user is ever matched to one (see
 `scripts/train_stage1.py`). The movie id is NOT a project title id; a
-`--catalogue` file can supply the crosswalk, and without one every rating is
-reported as unmapped rather than silently mis-joined.
+`--catalogue` is required and supplies the exact MovieLens crosswalk; without
+it the command fails closed rather than silently mis-joining raw movie IDs.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import argparse
 import csv
 import sys
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 #: C-153: 0.5–5.0 stars -> 0–10, preserving the source scale's endpoints.
@@ -43,84 +44,64 @@ def project_weight(stars: float) -> float | None:
     return None                      # converted 4 < value < 6 is neutral
 
 
-def _imdb_key(value: str | None) -> str | None:
-    digits = "".join(char for char in (value or "") if char.isdigit())
-    return f"tt{digits.zfill(7)}" if digits else None
+def movielens_ids(record: dict) -> set[str]:
+    """All exact MovieLens identifiers carried by a catalogue record."""
+    values: set[str] = set()
+    scalar = record.get("movielens_id")
+    if scalar not in (None, ""):
+        values.add(str(scalar))
+    plural = record.get("movielens_ids")
+    if isinstance(plural, (list, tuple, set)):
+        values.update(str(value) for value in plural if value not in (None, ""))
+    elif plural not in (None, ""):
+        values.add(str(plural))
+    values.update(
+        str(alias.get("source_id"))
+        for alias in record.get("aliases") or []
+        if alias.get("source") == "movielens" and alias.get("source_id") is not None
+    )
+    return values
 
 
-def _tmdb_key(value: str | None) -> str | None:
-    digits = "".join(char for char in (value or "") if char.isdigit())
-    return str(int(digits)) if digits else None
+def timestamp_utc(value) -> str:
+    """Convert MovieLens Unix seconds to the evaluation CSV's UTC format."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return ""
+    try:
+        parsed = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return ""
+    return parsed.isoformat().replace("+00:00", "Z")
 
 
 def build_crosswalk(catalogue_path: Path, links_path: Path) -> tuple[dict[str, str], int]:
-    """Join MovieLens IDs to catalogue IDs only through exact IMDb/TMDb IDs.
-
-    Ambiguous external identifiers or IMDb/TMDb disagreement are rejected,
-    never guessed. `movielens_id` remains supported for hand-authored fixtures.
-    """
+    """Join only exact MovieLens IDs; IMDb/TMDB are never training join keys."""
     import json
 
     catalogue = json.loads(catalogue_path.read_text(encoding="utf-8"))
-    imdb_to_titles: dict[str, set[str]] = {}
-    tmdb_to_titles: dict[str, set[str]] = {}
     direct: dict[str, set[str]] = {}
     for record in catalogue:
         title_id = str(record["id"])
-        for value in record.get("imdb_ids", []) + ([record["imdb_id"]] if record.get("imdb_id") else []):
-            key = _imdb_key(str(value))
-            if key:
-                imdb_to_titles.setdefault(key, set()).add(title_id)
-        for value in record.get("tmdb_ids", []) + ([record["tmdb_id"]] if record.get("tmdb_id") else []):
-            key = _tmdb_key(str(value))
-            if key:
-                tmdb_to_titles.setdefault(key, set()).add(title_id)
-        if record.get("movielens_id"):
-            direct.setdefault(str(record["movielens_id"]), set()).add(title_id)
-        # Canonical importer records keep source IDs on aliases rather than
-        # duplicate top-level fields.  Read those aliases as well; never use
-        # the Wikidata QID as a MovieLens movie ID.
-        for alias in record.get("aliases") or []:
-            source = str(alias.get("source") or "")
-            value = alias.get("source_id")
-            if value is None:
-                continue
-            if source == "movielens":
-                direct.setdefault(str(value), set()).add(title_id)
-            elif source == "imdb":
-                key = _imdb_key(str(value))
-                if key:
-                    imdb_to_titles.setdefault(key, set()).add(title_id)
-            elif source == "tmdb":
-                key = _tmdb_key(str(value))
-                if key:
-                    tmdb_to_titles.setdefault(key, set()).add(title_id)
+        for source_id in movielens_ids(record):
+            direct.setdefault(source_id, set()).add(title_id)
 
     crosswalk: dict[str, str] = {}
     conflicts = 0
     with links_path.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
-        if not {"movieId", "imdbId", "tmdbId"}.issubset(reader.fieldnames or []):
-            raise ValueError("links.csv must contain movieId, imdbId, and tmdbId columns")
+        if "movieId" not in (reader.fieldnames or []):
+            raise ValueError("links.csv must contain movieId")
         for row in reader:
             movie_id = (row.get("movieId") or "").strip()
             if not movie_id:
                 continue
             candidates = set(direct.get(movie_id, set()))
-            ambiguous = len(candidates) > 1
-            imdb = _imdb_key(row.get("imdbId"))
-            tmdb = _tmdb_key(row.get("tmdbId"))
-            for index, key in ((imdb_to_titles, imdb), (tmdb_to_titles, tmdb)):
-                if key:
-                    matches = index.get(key, set())
-                    if len(matches) > 1:
-                        ambiguous = True
-                    candidates.update(matches)
-            if ambiguous or len(candidates) != 1:
-                if candidates or ambiguous:
-                    conflicts += 1
-                continue
-            crosswalk[movie_id] = next(iter(candidates))
+            if len(candidates) == 1:
+                crosswalk[movie_id] = next(iter(candidates))
+            elif candidates:
+                conflicts += 1
     return crosswalk, conflicts
 
 
@@ -144,6 +125,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ratings not found: {args.ratings}", file=sys.stderr)
         return 1
 
+    if args.catalogue is None:
+        print("--catalogue is required: MovieLens ratings need a verified movielens alias", file=sys.stderr)
+        return 1
+    if not args.catalogue.is_file():
+        print(f"catalogue not found: {args.catalogue}", file=sys.stderr)
+        return 1
+
     crosswalk: dict[str, str] = {}
     conflicts = 0
     if args.links is not None:
@@ -163,26 +151,17 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if not crosswalk:
             print(
-                "no catalogue titles matched MovieLens links.csv by exact IMDb/TMDb ID; "
-                "refresh the Wikidata seed and re-import it before training",
+                "no catalogue titles matched MovieLens links.csv by exact MovieLens ID; "
+                "refresh the Wikidata P14449 seed and re-import it before training",
                 file=sys.stderr,
             )
             return 1
-    elif args.catalogue is not None and args.catalogue.is_file():
-        # Backward-compatible path for fixtures or curated catalogues that
-        # already carry an explicit MovieLens movieId.
+    else:
+        # Curated catalogues may already carry an explicit MovieLens movieId.
         import json
 
         for record in json.loads(args.catalogue.read_text(encoding="utf-8")):
-            source_ids = []
-            if record.get("movielens_id"):
-                source_ids.append(str(record["movielens_id"]))
-            source_ids.extend(
-                str(alias.get("source_id"))
-                for alias in (record.get("aliases") or [])
-                if alias.get("source") == "movielens" and alias.get("source_id") is not None
-            )
-            for source_id in source_ids:
+            for source_id in sorted(movielens_ids(record)):
                 # Ambiguous direct aliases fail closed instead of selecting a
                 # title arbitrarily.
                 previous = crosswalk.get(source_id)
@@ -193,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
 
     positives: dict[str, list[str]] = {}
     negatives: dict[str, list[str]] = {}
+    row_timestamps: dict[tuple[str, str], str] = {}
     skipped_neutral = 0
     skipped_unmapped = 0
     seen_pairs: set[tuple[str, str]] = set()
@@ -213,19 +193,17 @@ def main(argv: list[str] | None = None) -> int:
                 skipped_neutral += 1
                 continue
 
-            if crosswalk:
-                title_id = crosswalk.get(str(row["movieId"]))
-                if title_id is None:
-                    skipped_unmapped += 1
-                    continue
-            else:
-                title_id = str(row["movieId"])
+            title_id = crosswalk.get(str(row["movieId"]))
+            if not title_id:
+                skipped_unmapped += 1
+                continue
 
             user_id = f"ml-{row['userId']}"
             pair = (user_id, title_id)
             if pair in seen_pairs:
                 continue
             seen_pairs.add(pair)
+            row_timestamps[pair] = timestamp_utc(row.get("timestamp"))
             (positives if weight > 0 else negatives).setdefault(user_id, []).append(title_id)
 
     rows: list[tuple[str, str, float]] = []
@@ -248,8 +226,15 @@ def main(argv: list[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["user_id", "title_id", "weight"])
-        writer.writerows(rows)
+        # Keep provenance and chronology in the derived training view.  A
+        # blank/invalid source timestamp remains visible to the temporal
+        # evaluator instead of being silently relabelled as first-party data.
+        writer.writerow(["user_id", "title_id", "weight", "ts_utc", "source"])
+        for user_id, title_id, weight in rows:
+            writer.writerow([
+                user_id, title_id, weight,
+                row_timestamps.get((user_id, title_id), ""), "movielens",
+            ])
 
     per_user = Counter(user_id for user_id, _, _ in rows)
     print(f"wrote {args.out}")

@@ -1,0 +1,81 @@
+"""Stage-2 dataset wiring: real Top-200 negatives and graph affinity."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy import sparse
+
+from apps.api.ml.mood_features import title_moods
+from apps.api.ml.stage2.lightgcn import LightGCN, build_graph
+from scripts import train_stage2
+
+
+class FakeDataset:
+    def __init__(self, users):
+        self._user_id_mapping = {user: index for index, user in enumerate(users)}
+
+    def build_user_features(self, rows, normalize=False):
+        return sparse.csr_matrix(np.eye(len(rows), dtype=np.float32))
+
+
+class FakeModel:
+    def get_user_representations(self, features):
+        count = features.shape[0]
+        return np.zeros(count), np.arange(count * 2, dtype=float).reshape(count, 2) + 1
+
+    def get_item_representations(self, features):
+        count = features.shape[0]
+        return np.zeros(count), np.arange(count * 2, dtype=float).reshape(count, 2) + 2
+
+
+class FakeBundle:
+    def __init__(self, users):
+        self.model = FakeModel()
+        self.dataset = FakeDataset(users)
+        self.user_feature_matrix = None
+        self.user_feature_lists = [(user, []) for user in users]
+        self.item_features_matrix = sparse.eye(6, format="csr")
+
+
+def test_mood_feature_conversion_matches_serving():
+    features = ["mood:tense:low", "mood:warm:mid", "mood:dark:top", "mood:missing:present"]
+    assert train_stage2.moods_of(features) == title_moods([
+        {"key": "tense", "intensity": 2},
+        {"key": "warm", "intensity": 5},
+        {"key": "dark", "intensity": 10},
+        {"key": "missing", "intensity": None},
+    ])
+
+
+def test_dataset_uses_graph_affinity_and_top_pool_negatives():
+    catalogue = [f"i{index}" for index in range(6)]
+    registry = {
+        "catalogue": catalogue,
+        "stage1": {
+            "item_features": {
+                "type:film": list(range(6)),
+                "genre:drama:high": [0, 1],
+                "genre:comedy:present": [2, 3],
+            },
+            "user_features": {},
+        },
+    }
+    interactions = [
+        ("u1", "i0", 1.0), ("u1", "i1", -1.0),
+        ("u2", "i2", 1.0), ("u2", "i3", 1.0),
+    ]
+    edges = [(user, "INTERACTED", title, 1.0) for user, title, weight in interactions if weight > 0]
+    edges += [("i0", "HAS_GENRE", "drama", 1.0), ("i1", "HAS_GENRE", "comedy", 1.0)]
+    graph = build_graph(["u1", "u2"], catalogue, edges)
+    graph_model = LightGCN(graph, dimensions=4, epochs=1, batch_size=2, seed=3).fit()
+    metadata = {}
+    rows, labels = train_stage2.build_dataset(
+        registry, interactions, FakeBundle(["u1", "u2"]), graph_model=graph_model,
+        metadata=metadata, seed=4,
+    )
+    assert rows and labels
+    assert len(rows) == len(labels)
+    assert all(len(row) == 4 for row in rows)
+    assert metadata["affinity_source"] == "heterogeneous_lightgcn"
+    assert metadata["negative_counts"] == [4, 4]
+    assert set(labels) == {0, 1}

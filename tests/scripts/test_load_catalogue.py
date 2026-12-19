@@ -54,6 +54,25 @@ def test_payload_keeps_every_property_the_repository_projects(loader) -> None:
                 "age_numeric", "age_is_fallback"):
         assert key in row, f"{key} is projected by repository.py"
 
+def test_aliases_materialize_scalar_and_plural_external_ids(loader) -> None:
+    (row,) = loader.load_payload([base_record(
+        source_id="Q1",
+        aliases=[{"source": "wikidata", "source_id": "Q1"}],
+        movielens_id="10",
+        movielens_ids=["11", "10", ""],
+        tvmaze_ids=["82", "83"],
+        imdb_ids=["tt0000001"],
+        tmdb_ids=["100"],
+    )])
+    aliases = {(item["source"], item["source_id"]) for item in row["aliases"]}
+    assert aliases == {
+        ("wikidata", "Q1"), ("movielens", "10"), ("movielens", "11"),
+        ("tvmaze", "82"), ("tvmaze", "83"),
+        ("imdb", "tt0000001"), ("tmdb", "100"),
+    }
+    assert len(row["aliases"]) == len(aliases)
+
+
 def test_missing_age_band_marks_the_row_as_fallback(loader) -> None:
     """`age_is_fallback` is what the UI reads to show the warning sentence."""
     (row,) = loader.load_payload([base_record(age_band=None)])

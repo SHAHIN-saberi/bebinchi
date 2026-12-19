@@ -1,6 +1,6 @@
 # Project Specification — ببین‌چی
 
-**Specification status:** V1 DESIGN COMPLETE **AND APPROVED** (2026-12-02) — every V1 blocker is resolved in Section 16 (C-457–C-511); three items remain deferred post-V1 (C-509). C-512 is an approved post-closure catalogue-identity change. **The user approved `طرح_نهایی_V1_فارسی_برای_تأیید.md`, so Section 16 is now the implementation authority (C-511).**
+**Specification status:** V1 DESIGN COMPLETE **AND APPROVED** (2026-12-02) — every V1 blocker is resolved in Section 16 (C-457–C-511); three items remain deferred post-V1 (C-509). C-512 and C-513 are approved post-closure changes. **The user approved `طرح_نهایی_V1_فارسی_برای_تأیید.md`, so Section 16 is now the implementation authority (C-511).**
 **Last updated:** 2026-12-18
 **Canonical language:** English Markdown. Persian explanations are available from the assistant on request.  
 **Agent policy:** [`AGENTS.md`](./AGENTS.md)  
@@ -1357,7 +1357,7 @@ Preserve the field-specific release-year rules: Wikidata P577 for films/animated
 
 ## 16. V1 implementation design — all OPENs resolved (2026-12-02)
 
-**Authority.** This section is normative. It closes every entry in the §14 register: the 23 V1 blockers by decision, and the three deferred items (OPEN-001, OPEN-005, OPEN-028) by restating their deferral and its trigger. Each closure is a numbered decision (C-457–C-511, with post-closure C-512) recorded with its rationale and evidence. A requirement stated here is implementable as written; where a number is a starting value rather than a measured constant, the text says so and names the validation step that may change it.
+**Authority.** This section is normative. It closes every entry in the §14 register: the 23 V1 blockers by decision, and the three deferred items (OPEN-001, OPEN-005, OPEN-028) by restating their deferral and its trigger. Each closure is a numbered decision (C-457–C-511, with post-closure C-512 and C-513) recorded with its rationale and evidence. A requirement stated here is implementable as written; where a number is a starting value rather than a measured constant, the text says so and names the validation step that may change it.
 
 **What changed in authority, not in scope.** No new product feature, source family, dataset, model, package, or service is introduced. The closures use only the already-approved stack and data. Where an earlier decision left two compatible readings, this section picks one and records why.
 
@@ -1394,7 +1394,7 @@ Preserve the field-specific release-year rules: Wikidata P577 for films/animated
 | OPEN-027 | CLOSED | C-500, C-501 |
 | OPEN-028 | Deferred post-V1 (unchanged) | C-509 |
 
-Cross-cutting records: C-502 (chronology), C-503 (cascade vs. weighted fusion), C-504 (proposal-form versions and PDF overlay), C-505 (anime semantics), C-506 (stale survey and film-only fallback wording), C-507 (change control after closure), C-508 (definition of done), C-510 (the source appendix in §16.22), C-512 (deterministic catalogue identifiers).
+Cross-cutting records: C-502 (chronology), C-503 (cascade vs. weighted fusion), C-504 (proposal-form versions and PDF overlay), C-505 (anime semantics), C-506 (stale survey and film-only fallback wording), C-507 (change control after closure), C-508 (definition of done), C-510 (the source appendix in §16.22), C-512 (deterministic catalogue identifiers), C-513 (genre presence features).
 
 ### 16.2 Repository layout and module decomposition (C-457)
 
@@ -1984,7 +1984,7 @@ Automated checks: `tests/api/test_a11y_contract.py` asserts server-rendered land
 
 **Stage 1 — LightFM (C-478).** Loss: **logistic**. Rationale: the approved signals are explicitly signed (dislikes, skips, low ratings), and WARP/BPR consume positives only, so they would discard the negative half of the approved data; LightFM's documented behaviour is that logistic handles explicit positive *and* negative interactions while WARP targets top-of-list positives from positive-only data. This also makes the confirmed conditional input rule (one example per event) meaningful. Hyperparameters (starting values, to be confirmed by the validation grid, not retuned by taste): `no_components=64`, `learning_rate=0.05`, `loss='logistic'`, `item_alpha=1e-6`, `user_alpha=1e-6`, `max_sampled` unused for logistic, `epochs=30`, `num_threads=1`, `random_state=BBCHI_TRAIN_SEED`. `num_threads=1` is chosen for bit-reproducibility; the 1,784-title catalogue and MovieLens rows still train in minutes.
 
-Item features (binary presence, weight 1.0): `type:<film|series|animation>`, `subtype:<feature|series>`, `decade:<1950…2020>`, `genre:<key>:<low|mid|high|top>`, `mood:<key>:<bucket>`, `age:<band>`, `lang:<code>`, `country:<code>`, `runtime:<short|medium|long>`, `dir:<person_id>` (only for the 5,000 most frequent directors), `cast:<person_id>` (top-3 billed per title, 20,000 most frequent), `series_flag`. User features: `age_user:<13-17|18-24|25-34|35-44|45+>` when age is set. Missing intensity produces no feature (16.6). Titles with no features at all are excluded from training and reported; they can still be served by popularity fallback.
+Item features (binary presence, weight 1.0): `type:<film|series|animation>`, `subtype:<feature|series>`, `decade:<1950…2020>`, `genre:<key>:<low|mid|high|top>`, `genre:<key>:present` when a genre has no intensity, `mood:<key>:<bucket>`, `age:<band>`, `lang:<code>`, `country:<code>`, `runtime:<short|medium|long>`, `dir:<person_id>` (only for the 5,000 most frequent directors), `cast:<person_id>` (top-3 billed per title, 20,000 most frequent), `series_flag`. User features: `age_user:<13-17|18-24|25-34|35-44|45+>` when age is set. Stage 1 enables both user and item identity features with `user_alpha=1e-6` and `item_alpha=1e-6`. A missing genre intensity produces `genre:<key>:present`, preserving the graph relation without inventing an intensity; an explicit zero still produces no genre feature (16.6). Titles with no features at all are excluded from training and reported; they can still be served by popularity fallback.
 
 **Validation (C-478).** A grid over `no_components ∈ {32, 64, 128}` and `learning_rate ∈ {0.01, 0.05, 0.1}` with the split of 16.13; the selection metric is validation NDCG@10 averaged over three seeds; the grid and its results are written to `docs/evaluation.md`. The final model is retrained on train+validation with the chosen setting and evaluated once on test.
 
@@ -1994,7 +1994,7 @@ Item features (binary presence, weight 1.0): `type:<film|series|animation>`, `su
 |---|---|---|
 | `INTERACTED` | user → title | collapsed signed value, negative edges dropped (LightGCN assumes non-negative adjacency) and their titles excluded from that user's candidate positives |
 | `HAS_GENRE`, `HAS_MOOD` | title → label node | 1.0 if intensity ≠ null, else absent |
-| `DIRECTED`, `ACTED_IN` | title → person | 1.0 |
+| `DIRECTED`, `ACTED_IN`, `VOICE_ACTED_IN` | title → person | 1.0 |
 | `HAS_AGE` | title → age-band node | 1.0 |
 | `IN_SERIES` | title → series title | 1.0 |
 
@@ -2071,7 +2071,7 @@ Slack: weeks 3–4 and 9 are the compressible ones; the model weeks are not, bec
 
 ### 16.16 Metadata-enrichment script (C-490, C-491)
 
-**Inputs (C-490).** The frozen serving catalogue (the 1,784 Wikidata works) plus the approved source families. Outputs never touch canonical data directly.
+**Inputs (C-490).** The frozen serving catalogue (the 1,784 Wikidata works) plus the approved source families. Outputs never touch canonical data directly. Wikidata enrichment may retrieve Persian/English labels and descriptions and the exact rating properties P1657, P2629, P1981, P2756, P3156 and P3650; candidates pass through `choose_record` and the approved crosswalk before any reviewed band is applied. Fresh discovery covers works carrying P345, P14449, P4086 or P8729 rather than a random 200-item sample. Only Wikidata CC0, TVmaze CC BY-SA, and local MovieLens/Anime data may enter ML training; TMDB and IMDb metadata are excluded from training.
 
 | Field | Primary source | Rule |
 |---|---|---|
@@ -2127,7 +2127,7 @@ V1 is done when all of the following are true, each with evidence:
 9. Keyboard-only completion of the acceptance journey, and the ten accessibility criteria of 16.11 verified by their tests.
 10. The thesis builds from `docs/thesis/` in the university template, and every number in it traces to `docs/evaluation.md` and a commit.
 
-### 16.21 Decision records C-457–C-512
+### 16.21 Decision records C-457–C-513
 
 Each row states the decision, its basis, and the evidence or reasoning that supports it. "Selected by the agent under the 2026-12-02 delegation" is the provenance for every row in this table; none is a user click.
 
@@ -2189,6 +2189,7 @@ Each row states the decision, its basis, and the evidence or reasoning that supp
 | C-510 | Add §16.22: a source row for every technical claim in §16, plus an explicit statement of what the numbers are *not*. | The project rule is that no claim stands without a source. Twenty-plus claims had sources in the review trail but not in the normative text; a reviewer could not verify them from `PROJECT_SPEC.md` alone. The two stated limits (counts are of the supplied snapshot; thresholds are pre-registered engineering targets) prevent the appendix from being read as borrowed benchmark evidence. |
 | C-511 | Record the user's 2026-12-02 approval of §16 and treat it as the implementation authority; implementation proceeds in the C-508 increments under C-507's change control. | The approval is the gate C-507 §3 defined: before it, §16 was a complete but unapproved design; after it, every table, schema, parameter and copy string in §16 authorises code. Recorded with the user's own wording so the provenance is unambiguous. Nothing else changed in scope. |
 | C-512 | For imported Wikidata titles and people, derive canonical `id` as UUIDv5(`NAMESPACE_URL`, `urn:wikidata:<QID>`); retain the QID as an external alias and regenerate legacy random ID-map entries. First-party account and event identifier rules are unchanged. | CONFIRMED by the user on 2026-12-18 under C-507. This supersedes only the title/person UUID-generation portions of C-102/C-104/C-105, making catalogue imports reproducible while preserving the source identifier for verified joins. |
+| C-513 | Preserve genres whose intensity is missing as `genre:<key>:present` in Stage-1 features and the Stage-2 feature reader; do not drop them and do not invent an intensity. Explicit zero remains no feature. | CONFIRMED by the user on 2026-12-18 under C-507 as a controlled post-closure implementation decision. It prevents the presence-only Wikidata genre relations from disappearing from the 1,150 existing genre keys while keeping the intensity scale unchanged. |
 
 ### 16.22 Evidence sources for the design choices
 
