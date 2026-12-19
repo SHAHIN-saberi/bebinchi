@@ -19,6 +19,10 @@ from pathlib import Path
 
 from django.conf import settings
 
+from apps.api.catalog.taxonomy.age import intensity_bucket
+
+from .mood_features import title_moods
+
 # `MODELS_DIR` is imported as a *module reference*, not a copied value: the
 # loader resolves it at load time, so tests (and a relocated models directory)
 # that rebind `inference.MODELS_DIR` actually take effect. A `from ... import
@@ -39,17 +43,22 @@ RUNTIME_BUCKETS = {  # approved 0-10 intensity → feature bucket (§16.6)
 
 
 def genre_feature(key: str, intensity: int | None) -> str | None:
-    """`genre:<key>:<bucket>` or `None` when intensity is 0/missing."""
+    """`genre:<key>:<bucket>` or `genre:<key>:present` without intensity.
+
+    Wikidata genre statements are presence-only (C-513).  Dropping
+    those rows removed 1,150 catalogue genres from the model; a presence
+    feature preserves the graph relation without inventing an intensity.
+    """
     if intensity is None:
-        return None
-    bucket = RUNTIME_BUCKETS.get(intensity)
+        return f"genre:{key}:present"
+    bucket = intensity_bucket(intensity)
     return f"genre:{key}:{bucket}" if bucket else None
 
 
 def mood_feature(key: str, intensity: int | None) -> str | None:
     if intensity is None:
         return None
-    bucket = RUNTIME_BUCKETS.get(intensity)
+    bucket = intensity_bucket(intensity)
     return f"mood:{key}:{bucket}" if bucket else None
 
 
@@ -81,6 +90,70 @@ class TrainedEngine(Engine):
             return pickle.load(handle)                # noqa: S301 - local artefact
 
     # -- stage 1 ------------------------------------------------------------
+    def _user_history(self, user_id: str) -> set[str] | None:
+        """Read real ratings/events, or return ``None`` if the graph is down.
+
+        The recommendation service checks the graph before calling this method.
+        Keeping the direct-engine call safe for offline tests is useful, but an
+        unavailable graph must never be silently interpreted as proof that a
+        user has no history; the caller can therefore distinguish ``None`` from
+        an actual empty set.
+        """
+        from apps.api.interactions import graph
+
+        try:
+            return graph.engagement_title_ids(str(user_id))
+        except Exception:  # pragma: no cover - depends on the deployment graph
+            logger.warning("stage1_history_unavailable user=%s", user_id, exc_info=True)
+            return None
+
+    def _trained_user_row(self, user_id: str):
+        """Return the fitted identity+profile row for a training user, if any."""
+        bundle = self._stage1
+        dataset = getattr(bundle, "dataset", None)
+        mapping = getattr(dataset, "_user_id_mapping", {}) if dataset is not None else {}
+        if user_id not in mapping:
+            return None
+        matrix = getattr(bundle, "user_feature_matrix", None)
+        if matrix is not None:
+            return matrix[mapping[user_id]]
+        lists = getattr(bundle, "user_feature_lists", None)
+        if lists is not None and hasattr(dataset, "build_user_features"):
+            matrix = dataset.build_user_features(lists, normalize=False)
+            bundle.user_feature_matrix = matrix
+            return matrix[mapping[user_id]]
+        return None
+
+    def _history_scores(self, user_id: str, history: set[str], one_row):
+        """Score a local user whose history was not a Stage-1 training user.
+
+        LightFM represents a user as a weighted sum of user-feature vectors.
+        For an unseen local account there is no identity row to look up, so we
+        use the mean item representation of that account's actual history and
+        add the profile representation.  This is computed from the fitted
+        representations, rather than pretending the account is a cold user.
+        """
+        import numpy as np
+
+        model = self._stage1.model  # type: ignore[attr-defined]
+        item_biases, item_representations = model.get_item_representations(
+            features=self._stage1.item_features_matrix  # type: ignore[attr-defined]
+        )
+        user_biases, user_representations = model.get_user_representations(features=one_row)
+        positions = {
+            title_id: index for index, title_id in enumerate(self._catalogue)
+        }
+        history_positions = [positions[title] for title in history if title in positions]
+        if not history_positions:
+            return np.zeros(len(self._catalogue), dtype=np.float32)
+        history_representation = item_representations[history_positions].mean(axis=0)
+        user_representation = history_representation + user_representations[0]
+        return (
+            item_representations @ user_representation
+            + item_biases
+            + user_biases[0]
+        )
+
     def stage1_pool(self, user_id: str, exclude_ids: set[str],
                     limit: int) -> list[Candidate]:
         import numpy as np
@@ -98,16 +171,39 @@ class TrainedEngine(Engine):
         # is exactly the shape the model documents for "score many items".
         count = len(self._catalogue)
         one_row = self._user_feature_matrix([user_id])
-        user_features = sparse.csr_matrix(
-            np.tile(np.asarray(one_row.todense()), (count, 1))
-        )
-        scores = self._stage1.predict(  # type: ignore[attr-defined]
-            user_ids=np.zeros(count, dtype=np.int32),
-            item_ids=np.arange(count, dtype=np.int32),
-            user_features=user_features,
-            item_features=self._stage1.item_features_matrix,  # type: ignore[attr-defined]
-        )
-        order = np.argsort(-scores)
+        history = self._user_history(user_id)
+        if history is None:
+            # An unavailable graph is not evidence of an empty history.  The
+            # service's popularity fallback is the only explicit zero-event
+            # path; silently taking the cold branch here would hide an outage.
+            raise RuntimeError("Neo4j history unavailable; refusing cold-start fallback")
+        trained_row = self._trained_user_row(user_id) if history else None
+        if history and trained_row is not None:
+            # A training user retains both its identity feature and profile
+            # features; this is the real-history path, not the cold path.
+            user_features = sparse.csr_matrix(
+                np.tile(np.asarray(trained_row.todense()), (count, 1))
+            )
+            scores = self._stage1.predict(  # type: ignore[attr-defined]
+                user_ids=np.zeros(count, dtype=np.int32),
+                item_ids=np.arange(count, dtype=np.int32),
+                user_features=user_features,
+                item_features=self._stage1.item_features_matrix,  # type: ignore[attr-defined]
+            )
+        elif history:
+            scores = self._history_scores(user_id, history, one_row)
+        else:
+            # Only an actually empty history uses the profile-only cold path.
+            user_features = sparse.csr_matrix(
+                np.tile(np.asarray(one_row.todense()), (count, 1))
+            )
+            scores = self._stage1.predict(  # type: ignore[attr-defined]
+                user_ids=np.zeros(count, dtype=np.int32),
+                item_ids=np.arange(count, dtype=np.int32),
+                user_features=user_features,
+                item_features=self._stage1.item_features_matrix,  # type: ignore[attr-defined]
+            )
+        order = np.argsort(-scores, kind="stable")
         picked: list[Candidate] = []
         for index in order:
             title_id = self._catalogue[int(index)]
@@ -119,6 +215,7 @@ class TrainedEngine(Engine):
                 rank=len(picked),
                 genre_keys=[],          # filled below from the record
                 mood_keys=[],
+                moods={},
                 age_band=None,
             ))
             if len(picked) >= limit:
@@ -131,6 +228,7 @@ class TrainedEngine(Engine):
                 continue
             candidate.genre_keys = [g.key for g in record.feature_genres]
             candidate.mood_keys = [m.key for m in record.moods]
+            candidate.moods = title_moods(record.moods)
             candidate.age_band = record.age_band
         return picked
 
@@ -166,30 +264,140 @@ class TrainedEngine(Engine):
 
         rows: list[int] = []
         columns: list[int] = []
+        dataset = getattr(self._stage1, "dataset", None)
+        dataset_mapping = getattr(dataset, "_user_feature_mapping", {}) if dataset is not None else {}
+        stored_matrix = getattr(self._stage1, "user_feature_matrix", None)
+        model = getattr(self._stage1, "model", None)
+        embeddings = getattr(model, "user_embeddings", None)
+        model_width = (
+            int(embeddings.shape[0])
+            if embeddings is not None and hasattr(embeddings, "shape") else None
+        )
+        if model_width is not None:
+            # LightFM stores user_embeddings as [n_user_features, n_components].
+            # This is the fitted input width, not the latent component count.
+            width = model_width
+        elif stored_matrix is not None and hasattr(stored_matrix, "shape"):
+            # The fitted matrix includes LightFM's identity columns as well as
+            # the profile columns when the model itself is unavailable.
+            width = int(stored_matrix.shape[1])
+        elif dataset is not None and hasattr(dataset, "user_features_shape"):
+            # LightFM 1.17 exposes user_features_shape().  Its legacy
+            # features_shape() belongs to the *item* matrix and must not be
+            # used as a user-feature width.
+            width = int(dataset.user_features_shape()[1])
+        else:
+            # Last-resort legacy registry fallback.  A real fitted artefact
+            # always has one of the authoritative widths above.
+            width = max(self._user_feature_index.values(), default=-1) + 1
+
+        # build_models.py stores age-bucket positions in the profile-only
+        # registry.  LightFM Dataset inserts one identity column per training
+        # user before those profile columns.  When the Dataset mapping is not
+        # available, recover that offset from the fitted width and registry
+        # vocabulary; using the registry position directly would activate the
+        # first training user's identity instead of the account's age.
+        profile_offset = 0
+        identity_features = bool(
+            getattr(self, "registry", {}).get("stage1", {}).get("user_identity_features", False)
+        )
+        if not dataset_mapping and identity_features and self._user_feature_index:
+            profile_offset = max(0, width - len(self._user_feature_index))
         for row, user_id in enumerate(wanted):
             bucket = age_user_bucket(ages.get(user_id))
             if bucket is None:
                 continue
-            index = self._user_feature_index.get(f"age_user:{bucket}")
-            if index is None:
-                # A registry written before this feature existed is not a
-                # crash: the row has no age feature, like an account without
-                # an age.
+            feature = f"age_user:{bucket}"
+            if dataset_mapping:
+                # A fitted Dataset is authoritative; a missing feature means
+                # that it was not present in training, not permission to use a
+                # different registry column.
+                index = dataset_mapping.get(feature)
+            else:
+                index = self._user_feature_index.get(feature)
+                if index is not None:
+                    index += profile_offset
+            if index is None or index >= width:
                 continue
             rows.append(row)
             columns.append(index)
 
-        width = max(1, len(self._user_feature_index))
+        width = max(1, width)
         values = np.ones(len(rows), dtype=np.float32)
         return sparse.csr_matrix((values, (rows, columns)), shape=(len(wanted), width))
 
     # -- stage 2 ------------------------------------------------------------
+    def _fill_gcn_affinity(self, user_id: str, candidates: list[Candidate]) -> None:
+        """Populate candidate affinities from the registered Stage-2 model.
+
+        New artefacts contain a :class:`LightGCN` instance (or a dictionary
+        wrapping one).  The small embedding-dict form is also accepted so an
+        offline export does not need to pickle a SciPy graph.  A legacy
+        logistic-head-only artefact is rejected rather than silently injecting
+        a constant zero or mislabelling a Stage-1 dot product as GCN.
+        """
+        if not candidates:
+            return
+        artifact = self._stage2
+        model = artifact.get("model") if isinstance(artifact, dict) else artifact
+        if model is None and isinstance(artifact, dict):
+            model = artifact.get("lightgcn")
+        title_ids = [candidate.title_id for candidate in candidates]
+        history = self._user_history(user_id)
+        if history is None:
+            raise RuntimeError("Neo4j history unavailable; cannot compute Stage-2 affinity")
+        values = None
+        if model is not None and hasattr(model, "affinity"):
+            values = model.affinity(user_id, title_ids, history=history)
+        elif isinstance(artifact, dict) and "user_embeddings" in artifact:
+            values = self._embedding_dict_affinity(artifact, user_id, title_ids, history)
+        if values is None:
+            # A logistic-head-only artefact is not a heterogeneous LightGCN.
+            # Fail explicitly rather than renaming a Stage-1 dot product as
+            # gcn_affinity or silently filling the feature with zero.
+            raise NotImplementedError(
+                "registered Stage-2 artefact does not contain LightGCN affinities; "
+                "retrain with scripts/train_stage2.py"
+            )
+        import numpy as np
+
+        values = np.asarray(values, dtype=np.float64).reshape(-1)
+        if len(values) != len(candidates):
+            raise ValueError("Stage-2 affinity count does not match candidate pool")
+        if not np.all(np.isfinite(values)):
+            raise ValueError("Stage-2 affinity contains a non-finite value")
+        for candidate, value in zip(candidates, values):
+            candidate.gcn_affinity = float(value)
+
+    def _embedding_dict_affinity(self, artifact: dict, user_id: str,
+                                 title_ids: list[str], history: set[str]):
+        import numpy as np
+
+        user_embeddings = np.asarray(artifact["user_embeddings"], dtype=np.float64)
+        item_embeddings = np.asarray(artifact["item_embeddings"], dtype=np.float64)
+        catalogue = list(artifact.get("catalogue", self._catalogue))
+        user_index = artifact.get("user_index", {})
+        item_index = artifact.get("item_index", {title: i for i, title in enumerate(catalogue)})
+        key = str(user_id)
+        if key in user_index:
+            user_vector = user_embeddings[int(user_index[key])]
+        else:
+            positions = [int(item_index[title]) for title in history if title in item_index]
+            if not positions:
+                return None
+            user_vector = item_embeddings[positions].mean(axis=0)
+        positions = [int(item_index[title]) for title in title_ids if title in item_index]
+        if len(positions) != len(title_ids):
+            return None
+        return item_embeddings[positions] @ user_vector
+
     def rerank(self, user_id: str, candidates: list[Candidate]) -> list[Candidate]:
         if self._stage2 is None:
             raise NotImplementedError("stage 2 artefact is not registered")
         from .stage2_rerank import rerank_candidates
         from .user_features import build_taste
 
+        self._fill_gcn_affinity(user_id, candidates)
         # Without the user's own genres and moods, `genre_overlap` and
         # `mood_alignment` would both be 0 for everyone, and the head would
         # order the pool by stage-1 score with extra steps. `build_taste`
@@ -198,8 +406,13 @@ class TrainedEngine(Engine):
         taste = build_taste(user_id)
         if taste.is_empty:
             logger.info("rerank_without_user_taste user=%s", user_id)
+        head = self._stage2.get("head") if isinstance(self._stage2, dict) else self._stage2
+        if head is None and isinstance(self._stage2, dict):
+            head = self._stage2.get("logistic_head")
+        if head is None or not hasattr(head, "predict_proba"):
+            raise NotImplementedError("registered Stage-2 artefact has no fitted logistic head")
         return rerank_candidates(
-            self._stage2,
+            head,
             user_id,
             candidates,
             user_genres=taste.genres,

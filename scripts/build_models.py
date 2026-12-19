@@ -84,9 +84,15 @@ def item_features(record: dict) -> list[str]:
     if decade:
         features.append(f"decade:{decade}")
     for genre in record.get("genres") or []:
-        bucket = intensity_bucket(genre.get("intensity"))
+        raw_intensity = genre.get("intensity")
+        bucket = intensity_bucket(raw_intensity)
         if bucket:
             features.append(f"genre:{genre['key']}:{bucket}")
+        elif raw_intensity is None:
+            # C-512 change record: a genre with no intensity is still present
+            # in the graph and must not silently disappear from model input.
+            # An explicit zero remains the approved "no feature" value.
+            features.append(f"genre:{genre['key']}:present")
     for mood in record.get("moods") or []:
         bucket = intensity_bucket(mood.get("intensity"))
         if bucket:
@@ -235,6 +241,10 @@ def main(argv: list[str] | None = None) -> int:
             "loss": "logistic",
             "no_components": 64,
             "learning_rate": 0.05,
+            "user_alpha": 1e-6,
+            "item_alpha": 1e-6,
+            "user_identity_features": True,
+            "item_identity_features": True,
         },
         "stage2": None,          # filled by train_stage2.py when it runs
         "notes": "registry written by scripts/build_models.py",

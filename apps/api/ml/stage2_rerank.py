@@ -40,7 +40,10 @@ def jaccard(left: Iterable[str], right: Iterable[str]) -> float:
 
 
 def mood_alignment(user_moods: dict[str, int], title_moods: dict[str, int]) -> float:
-    shared = set(user_moods) & set(title_moods)
+    shared = {
+        key for key in set(user_moods) & set(title_moods)
+        if user_moods[key] is not None and title_moods[key] is not None
+    }
     if not shared:
         return 0.0
     mean_delta = sum(abs(user_moods[key] - title_moods[key]) for key in shared) / len(shared)
@@ -55,7 +58,15 @@ def rerank_candidates(head, user_id: str, candidates: list[Candidate],
     if not candidates:
         return []
 
-    normalised_affinity = _min_max([float(c.gcn_affinity) for c in candidates])
+    if any(candidate.gcn_affinity is None for candidate in candidates):
+        raise ValueError("Stage-2 reranking requires a genuine LightGCN affinity for every candidate")
+    try:
+        affinities = [float(candidate.gcn_affinity) for candidate in candidates]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Stage-2 affinity must be numeric") from exc
+    if not all(math.isfinite(value) for value in affinities):
+        raise ValueError("Stage-2 affinity must be finite")
+    normalised_affinity = _min_max(affinities)
     normalised_stage1 = _min_max([candidate.stage1_score for candidate in candidates])
 
     for index, candidate in enumerate(candidates):
@@ -63,7 +74,7 @@ def rerank_candidates(head, user_id: str, candidates: list[Candidate],
             normalised_affinity[index],
             normalised_stage1[index],
             jaccard(user_genres, candidate.genre_keys),
-            mood_alignment(user_moods, {key: 5 for key in candidate.mood_keys}),
+            mood_alignment(user_moods, candidate.moods),
         ]
         candidate.probability = float(head.predict_proba([features])[0][1])
 

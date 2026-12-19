@@ -28,11 +28,13 @@ Input format
 or more and a positive event are `1.0`, a rating of 4 or less is `-1.0`.
 MovieLens ratings can be converted with `scripts/prepare_movielens.py`.
 
-**Users are training-only.** Stage 1 learns item embeddings from interaction
-rows; a served account is matched through its `age_user:` feature and has no
-trained embedding of its own, which is why `runtime.stage1_pool` scores the
-requesting user with an all-zero user id. That is the cold-start path the
-specification approves, not a shortcut.
+**Identity and history.** Stage 1 enables both user and item identity features
+with the approved `1e-6` L2 values. A served account with real Neo4j history
+uses its fitted identity/profile row when it was a training user; a new local
+account with history is represented from its actual interacted-item
+representations. Only an account with no history uses the profile-only cold
+path. The runtime reads the fitted Dataset mappings so identity columns cannot
+be confused with age-feature columns.
 
 Determinism
 -----------
@@ -65,6 +67,8 @@ NO_COMPONENTS = 64
 LEARNING_RATE = 0.05
 EPOCHS = 30
 NUM_THREADS = 1
+USER_ALPHA = 1e-6
+ITEM_ALPHA = 1e-6
 
 
 #: The payload class lives in `apps/api/ml/bundle.py`, not here: `pickle`
@@ -127,6 +131,10 @@ def read_interactions(path: Path) -> list[tuple[str, str, float]]:
         if missing:
             raise SystemExit(f"{path} is missing columns: {sorted(missing)}")
         for line, row in enumerate(reader, start=2):
+            source = (row.get("source") or "").strip().lower()
+            source = {"ml25m": "movielens", "first-party": "first_party"}.get(source, source)
+            if source and source not in {"first_party", "movielens", "anime"}:
+                raise SystemExit(f"{path}:{line}: disallowed training source {source!r}")
             try:
                 rows.append((
                     row["user_id"].strip(),
@@ -186,11 +194,18 @@ def main(argv: list[str] | None = None) -> int:
             f"(first: {sorted(unknown)[:5]}). Re-run build_models.py on the same catalogue."
         )
 
-    user_ages = read_user_ages(args.ages)
     users = sorted({user_id for user_id, _, _ in interactions})
+    # The age file may contain the whole account table, while this artefact is
+    # fitted only on interaction users.  Ignore unrelated accounts and emit an
+    # explicit featureless row for every training user without an age.
+    supplied_ages = read_user_ages(args.ages)
+    user_ages = {user_id: supplied_ages.get(user_id) for user_id in users}
 
     started = time.time()
-    dataset = Dataset(user_identity_features=False, item_identity_features=False)
+    dataset = Dataset(
+        user_identity_features=True,
+        item_identity_features=True,
+    )
     dataset.fit(
         users=users,
         items=list(range(len(catalogue))),
@@ -219,6 +234,8 @@ def main(argv: list[str] | None = None) -> int:
         loss=LOSS,
         no_components=NO_COMPONENTS,
         learning_rate=LEARNING_RATE,
+        user_alpha=USER_ALPHA,
+        item_alpha=ITEM_ALPHA,
         random_state=args.seed,
     )
     model.fit(
@@ -230,7 +247,12 @@ def main(argv: list[str] | None = None) -> int:
         verbose=False,
     )
 
+    # The serving path needs these mappings to turn a trained local user into
+    # its LightFM feature row and item identity features into item vectors.
     bundle = Bundle(model, item_features, catalogue, registry["stage1"]["item_features"])
+    bundle.user_feature_lists = user_feature_lists(registry, user_ages)
+    bundle.user_feature_matrix = user_features
+    bundle.dataset = dataset
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     target = MODELS_DIR / registry["stage1"]["path"]
     with target.open("wb") as handle:

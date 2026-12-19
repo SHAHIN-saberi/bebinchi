@@ -68,7 +68,8 @@ def test_item_feature_strings_use_the_approved_families():
         "runtime_minutes": 95,
         "age_band": "6+",
         "genres": [{"key": "adventure", "intensity": 8},
-                   {"key": "comedy", "intensity": 0}],   # 0 ⇒ no feature
+                   {"key": "comedy", "intensity": 0},  # 0 ⇒ no feature
+                   {"key": "documentary"}],             # missing ⇒ present
         "moods": [{"key": "warm", "intensity": 4}],
         "languages": ["fa"],
         "countries": ["IR"],
@@ -81,7 +82,9 @@ def test_item_feature_strings_use_the_approved_families():
     assert "subtype:feature" in features
     assert "decade:2010" in features
     assert "genre:adventure:high" in features
-    assert "genre:comedy" not in " ".join(features)
+    assert "genre:comedy" not in features
+    assert "genre:comedy:present" not in features
+    assert "genre:documentary:present" in features
     assert "mood:warm:mid" in features
     assert "age:6+" in features
     assert "lang:fa" in features and "country:IR" in features

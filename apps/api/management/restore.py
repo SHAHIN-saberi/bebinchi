@@ -21,6 +21,7 @@ administrator confirmations.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import shutil
@@ -125,7 +126,12 @@ def validate_archive(tar_path: Path, workdir: Path) -> dict:
                 if not target.is_relative_to(root_workdir):
                     raise ArchiveError("نام فایل داخل بایگانی نامعتبر است.")
                 seen_members.add(canonical)
-            archive.extractall(workdir)           # noqa: S202 - members checked above
+            # Python 3.12+ applies the data filter; the manual member checks
+            # above remain the fail-closed path on older supported runtimes.
+            if "filter" in inspect.signature(archive.extractall).parameters:
+                archive.extractall(workdir, filter="data")  # noqa: S202
+            else:  # pragma: no cover - exercised on Python 3.11 test runners
+                archive.extractall(workdir)  # noqa: S202 - members checked above
     except (tarfile.TarError, OSError, EOFError) as exc:
         raise ArchiveError("بایگانی readable نیست یا ساختار آن معتبر نیست.") from exc
 

@@ -17,7 +17,7 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "import_catalogue.py"
 FIELDS = [
-    "qid", "title_en", "media_types", "release_dates", "genre_qids", "genres_en",
+    "qid", "title_en", "title_fa", "description_en", "description_fa", "media_types", "release_dates", "genre_qids", "genres_en",
     "language_qids", "languages_en", "country_qids", "countries_en",
     "runtime_minutes", "director_qids", "directors_en", "cast_member_qids",
     "cast_members_en", "voice_actor_qids", "voice_actors_en", "based_on_qids",
@@ -232,6 +232,43 @@ def test_voice_actors_have_canonical_ids_and_distinct_roles(importer) -> None:
     assert record["voice_actor_ids"] == record["cast"][1:]
 
 
+def test_persian_person_labels_are_not_replaced_by_english(importer) -> None:
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q8", "title_en": "z", "title_fa": "فارسی",
+         "media_types": "film", "director_qids": "Q10"},
+        {"Q10": "Director"}, importer.Review(), persian_labels={"Q10": "کارگردان"},
+    )
+    assert record["title_fa"] == "فارسی"
+    assert record["person_aliases"][0]["name_en"] == "Director"
+    assert record["person_aliases"][0]["name_fa"] == "کارگردان"
+
+
+def test_title_and_synopsis_labels_come_from_the_labels_file(tmp_path: Path, importer) -> None:
+    seed = write_seed(tmp_path / "seed.csv", [
+        {"qid": "Q42", "media_types": "film"},
+    ])
+    labels = tmp_path / "labels.csv"
+    with labels.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=[
+            "qid", "label_en", "label_fa", "description_en", "description_fa",
+        ])
+        writer.writeheader()
+        writer.writerow({
+            "qid": "Q42", "label_en": "English title", "label_fa": "عنوان فارسی",
+            "description_en": "English synopsis", "description_fa": "خلاصه فارسی",
+        })
+    out = tmp_path / "catalogue.json"
+    assert importer.main([
+        "--seed", str(seed), "--labels", str(labels), "--out", str(out),
+        "--review-dir", str(tmp_path / "review"), "--lock", str(tmp_path / "import.lock"),
+    ]) == 0
+    (record,) = json.loads(out.read_text(encoding="utf-8"))
+    assert record["title_en"] == "English title"
+    assert record["title_fa"] == "عنوان فارسی"
+    assert record["synopsis_en"] == "English synopsis"
+    assert record["synopsis_fa"] == "خلاصه فارسی"
+
+
 def test_release_year_rejects_impossible_values(importer) -> None:
     assert importer.first_year("+2015-00-00") == 2015
     assert importer.first_year("1850-01-01") is None     # before film existed
@@ -267,6 +304,24 @@ def test_end_to_end_writes_sorted_json_and_review(tmp_path: Path, importer) -> N
     assert {record["source_id"]: record["id"] for record in second} == first_ids
     rows = list(csv.DictReader((review / "catalogue_unmapped.csv").open(encoding="utf-8")))
     assert {row["value"] for row in rows} == {"nope", "podcast"}
+
+
+def test_cli_refuses_to_write_when_import_lock_is_held(tmp_path: Path, importer) -> None:
+    import fcntl
+
+    seed = write_seed(tmp_path / "seed.csv", [
+        {"qid": "Q10", "title_en": "A", "media_types": "film"},
+    ])
+    out = tmp_path / "catalogue.json"
+    out.write_text("unchanged", encoding="utf-8")
+    lock_path = tmp_path / "import.lock"
+    with lock_path.open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert importer.main([
+            "--seed", str(seed), "--out", str(out),
+            "--review-dir", str(tmp_path / "review"), "--lock", str(lock_path),
+        ]) == 1
+    assert out.read_text(encoding="utf-8") == "unchanged"
 
 
 def test_empty_review_is_still_written_for_wizard_copyback(tmp_path: Path, importer) -> None:

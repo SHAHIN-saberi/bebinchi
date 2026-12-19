@@ -104,6 +104,7 @@ def test_predict_scores_the_whole_catalogue_for_one_user(monkeypatch) -> None:
     monkeypatch.setattr(engine, "_user_feature_matrix",
                         StubEngine._user_feature_matrix.__get__(engine))
     monkeypatch.setattr(repository, "titles_by_ids", lambda ids: {})
+    monkeypatch.setattr(engine, "_user_history", lambda user_id: set())
 
     pool = engine.stage1_pool("a", set(), 3)
     assert [candidate.title_id for candidate in pool] == ["Q3", "Q2", "Q1"] or \
@@ -127,6 +128,7 @@ def test_exclusions_and_limit_are_respected(monkeypatch) -> None:
     monkeypatch.setattr(engine, "_user_feature_matrix",
                         StubEngine._user_feature_matrix.__get__(engine))
     monkeypatch.setattr(repository, "titles_by_ids", lambda ids: {})
+    monkeypatch.setattr(engine, "_user_history", lambda user_id: set())
 
     pool = engine.stage1_pool("a", {"Q2"}, 3)
     assert "Q2" not in {candidate.title_id for candidate in pool}

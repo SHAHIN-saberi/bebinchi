@@ -426,6 +426,9 @@ def build_record(
     *,
     title_ids: dict[str, str] | None = None,
     person_ids: dict[str, str] | None = None,
+    persian_labels: dict[str, str] | None = None,
+    persian_descriptions: dict[str, str] | None = None,
+    english_descriptions: dict[str, str] | None = None,
 ) -> dict | None:
     """Build one canonical record without inventing source facts.
 
@@ -435,14 +438,21 @@ def build_record(
     retained in ``aliases``/``person_aliases`` for verified crosswalk joins
     only.
     """
+    persian_labels = persian_labels or {}
+    persian_descriptions = persian_descriptions or {}
+    english_descriptions = english_descriptions or {}
     resolved = resolve_media_type(row.get("media_types", ""), review, row)
     if resolved is None:
         return None                       # unusable/ambiguous without one type
     content_type, subtype = resolved
 
-    title = (row.get("title_en") or "").strip()
     source_qid = (row.get("qid") or "").strip()
-    if not title or not QID.match(source_qid):
+    title = (row.get("title_en") or labels.get(source_qid) or "").strip()
+    title_fa = (row.get("title_fa") or persian_labels.get(source_qid) or "").strip()
+    # A Wikidata item can have a Persian label without an English label.  Keep
+    # the two fields distinct instead of discarding that real work or copying
+    # Persian text into title_en.
+    if (not title and not title_fa) or not QID.match(source_qid):
         return None
 
     series_qids = split_values(row.get("series_qids"))
@@ -470,7 +480,7 @@ def build_record(
             "source": "wikidata",
             "source_id": qid,
             "name_en": labels.get(qid),
-            "name_fa": labels.get(qid),
+            "name_fa": persian_labels.get(qid),
             "match_method": "exact_id",
         })
 
@@ -495,9 +505,12 @@ def build_record(
         "source": "wikidata", "source_id": source_qid, "match_method": "exact_id",
     }]
     for source, field in (("imdb", "imdb_ids"), ("tmdb", "tmdb_ids"),
-                          ("movielens", "movielens_ids")):
+                          ("movielens", "movielens_ids"),
+                          ("myanimelist", "myanimelist_ids"),
+                          ("anilist", "anilist_ids"),
+                          ("tvmaze", "tvmaze_ids")):
         aliases.extend(
-            {"source": source, "source_id": value, "match_method": "reviewed"}
+            {"source": source, "source_id": value, "match_method": "exact_id"}
             for value in split_labels(row.get(field))
         )
     # A single-valued fixture field is common in hand-authored catalogues.
@@ -513,6 +526,9 @@ def build_record(
             "source": "wikidata",
             "source_id": qid,
             "title_en": labels.get(qid),
+            "title_fa": persian_labels.get(qid),
+            "description_fa": persian_descriptions.get(qid),
+            "description_en": english_descriptions.get(qid),
         }
         for qid in series_qids
     ]
@@ -520,11 +536,19 @@ def build_record(
         "id": _new_id(title_ids, source_qid),
         "source_id": source_qid,
         "aliases": aliases,
-        "title_en": title,
-        "title_original": (row.get("title_original") or title).strip(),
-        "title_fa": (row.get("title_fa") or None),
+        "title_en": title or None,
+        "title_original": (row.get("title_original") or title or title_fa).strip(),
+        "title_fa": title_fa or None,
+        "synopsis_fa": (row.get("description_fa") or row.get("synopsis_fa")
+                        or persian_descriptions.get(source_qid) or None),
+        "synopsis_en": (row.get("description_en") or row.get("synopsis_en")
+                        or english_descriptions.get(source_qid) or None),
         "imdb_ids": split_labels(row.get("imdb_ids")),
         "tmdb_ids": split_labels(row.get("tmdb_ids")),
+        "movielens_ids": split_labels(row.get("movielens_ids")),
+        "myanimelist_ids": split_labels(row.get("myanimelist_ids")),
+        "anilist_ids": split_labels(row.get("anilist_ids")),
+        "tvmaze_ids": split_labels(row.get("tvmaze_ids")),
         "content_type": content_type,
         "animation_subtype": subtype,
         "release_year": first_year(row.get("release_dates")),
@@ -554,7 +578,7 @@ def build_record(
     return record
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main_impl(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seed", type=Path, required=True,
                         help="catalog_seed.csv written by collect_wikidata_seed.py")
@@ -568,6 +592,8 @@ def main(argv: list[str] | None = None) -> int:
         "--id-map", type=Path, default=None,
         help="persistent source-QID to canonical-UUID map (default: beside --out)",
     )
+    parser.add_argument("--lock", type=Path, default=REPO_ROOT / "data/.import.lock",
+                        help="advisory lock shared with metadata enrichment")
     args = parser.parse_args(argv)
     id_map_path = args.id_map or args.out.parent / "id_map.json"
 
@@ -576,9 +602,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     labels: dict[str, str] = {}
+    persian_labels: dict[str, str] = {}
+    persian_descriptions: dict[str, str] = {}
+    english_descriptions: dict[str, str] = {}
     if args.labels and args.labels.is_file():
         with args.labels.open(encoding="utf-8-sig", newline="") as handle:
-            labels = {row["qid"]: row["label_en"] for row in csv.DictReader(handle)}
+            for row in csv.DictReader(handle):
+                entity = row.get("qid") or ""
+                if not entity:
+                    continue
+                labels[entity] = row.get("label_en") or ""
+                persian_labels[entity] = row.get("label_fa") or ""
+                persian_descriptions[entity] = row.get("description_fa") or ""
+                english_descriptions[entity] = row.get("description_en") or ""
 
     review = Review()
     with args.seed.open(encoding="utf-8-sig", newline="") as handle:
@@ -621,6 +657,9 @@ def main(argv: list[str] | None = None) -> int:
     for row in seed_rows:
         record = build_record(
             row, labels, review, title_ids=title_ids, person_ids=person_ids,
+            persian_labels=persian_labels,
+            persian_descriptions=persian_descriptions,
+            english_descriptions=english_descriptions,
         )
         if record is None:
             skipped += 1
@@ -676,6 +715,26 @@ def main(argv: list[str] | None = None) -> int:
     if rows:
         print(f"  unmapped values for review: {len(rows)} -> {args.review_dir}")
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Serialize catalogue writes with the enrichment review commands."""
+    import sys as _sys
+
+    arguments = list(_sys.argv[1:] if argv is None else argv)
+    if "-h" in arguments or "--help" in arguments:
+        return _main_impl(arguments)
+    lock_parser = argparse.ArgumentParser(add_help=False)
+    lock_parser.add_argument("--lock", type=Path, default=REPO_ROOT / "data/.import.lock")
+    lock_args, _unknown = lock_parser.parse_known_args(arguments)
+    from scripts.enrich_metadata import import_lock
+
+    try:
+        with import_lock(lock_args.lock):
+            return _main_impl(arguments)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
