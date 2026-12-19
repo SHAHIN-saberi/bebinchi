@@ -35,9 +35,18 @@ class Comment(models.Model):
     title_id = models.UUIDField("اثر", db_index=True)     # graph id, not an FK
     author = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name="comments",
         verbose_name="نویسنده",
+    )
+    # Approved comments retained after account deletion have no SQLite author
+    # row.  This fresh random key is metadata only; it is never rendered as a
+    # public identity or derived from the old UUID/email.
+    author_anonymized_key = models.CharField(
+        "کلید بی‌نام‌سازی نویسنده", max_length=32, null=True, blank=True,
+        db_index=True,
     )
     body = models.TextField("متن", validators=[MaxLengthValidator(COMMENT_MAX_CODE_POINTS)])
     status = models.CharField(

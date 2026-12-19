@@ -46,10 +46,39 @@ def _reason_codes(genres: list[str], moods: list[str]) -> list[str]:
     return codes[:MAX_REASON_CODES]
 
 
-def catalogue_popularity(limit: int) -> list[str]:
-    """Popularity fallback: the approved catalogue sort, not a invented score."""
-    records = repository.list_titles({}, sort="title", skip=0, limit=limit)
-    return [record.id for record in records]
+def _catalogue_records():
+    """Read the complete catalogue for pre-cut eligibility and popularity."""
+    total = repository.count_titles({})
+    if not total:
+        return []
+    return repository.list_titles({}, sort="year_desc", skip=0, limit=total)
+
+
+def catalogue_popularity(limit: int, exclude_ids: set[str] | None = None,
+                         allow_band=None) -> list[str]:
+    """Popularity order with all eligibility rules applied before the cut."""
+    excluded = exclude_ids or set()
+    allow_band = allow_band or (lambda _band: True)
+    return [
+        record.id for record in _catalogue_records()
+        if record.id not in excluded and allow_band(record.age_band)
+    ][:limit]
+
+
+def _popularity_items(records, excluded: set[str], allow_band) -> list[RecommendationItem]:
+    eligible = [
+        record for record in records
+        if record.id not in excluded and allow_band(record.age_band)
+    ][:settings.RECOMMENDATION_MAX_TITLES]
+    return [
+        RecommendationItem(
+            title_id=record.id,
+            score=0.0,
+            reason_codes=[POPULARITY_CODE],
+            stage1_rank=rank,
+        )
+        for rank, record in enumerate(eligible)
+    ]
 
 
 def build_for_user(user) -> tuple[list[RecommendationItem], str, str | None]:
@@ -58,6 +87,8 @@ def build_for_user(user) -> tuple[list[RecommendationItem], str, str | None]:
     Exclusions happen **before** the pool cut, so an ineligible title can
     never occupy a slot in the top 200 (C-480).
     """
+    if not settings.RECOMMENDER_ENABLED:
+        raise RecommenderNotReady("recommender disabled")
     # `_load_engine` is the only sanctioned entry point: it maps a missing
     # artefact to `None`, which becomes the approved 503. Calling the ML
     # loader directly would leak a `FileNotFoundError` as a 500.
@@ -68,36 +99,31 @@ def build_for_user(user) -> tuple[list[RecommendationItem], str, str | None]:
     excluded = graph.engagement_title_ids(str(user.id))
     excluded |= recent_title_ids(str(user.id))
     allow_band = age_gate(band_for_age(user.age_years))
+    records = _catalogue_records()
+
+    # Age ineligibility is an exclusion, not a post-processing filter.  Add it
+    # to the engine's exclusion set so an ineligible high-scoring title cannot
+    # consume one of the 200 candidate slots (C-480).
+    excluded |= {
+        record.id for record in records if not allow_band(record.age_band)
+    }
+
+    # A genuinely new account gets the approved popularity fallback directly;
+    # it must not need a stage-1 interaction row merely to reach that branch.
+    if not graph.has_interaction_history(str(user.id)):
+        return _popularity_items(records, excluded, allow_band), engine.model_version, "popular"
 
     pool = engine.stage1_pool(
         user_id=str(user.id),
         exclude_ids=excluded,
         limit=settings.RECOMMENDATION_MAX_TITLES,
     )
+    # Keep this as defense in depth for custom engine implementations; the
+    # exclusion set above is the rule that governs the actual top-200 cut.
     pool = [candidate for candidate in pool if allow_band(candidate.age_band)]
 
     if not pool:
-        # A brand-new account: the popularity fallback still respects the age
-        # gate, so a toddler's account never receives an 18+ title.
-        popular = [
-            title_id for title_id in catalogue_popularity(50)
-            if title_id not in excluded
-        ]
-        records = repository.titles_by_ids(popular)
-        filtered = [
-            title_id for title_id in popular
-            if allow_band(records[title_id].age_band if title_id in records else None)
-        ]
-        items = [
-            RecommendationItem(
-                title_id=title_id,
-                score=0.0,
-                reason_codes=[POPULARITY_CODE],
-                stage1_rank=rank,
-            )
-            for rank, title_id in enumerate(filtered)
-        ]
-        return items, engine.model_version, "popular"
+        return _popularity_items(records, excluded, allow_band), engine.model_version, "popular"
 
     if not engine.has_stage2:
         items = [

@@ -59,56 +59,77 @@ def _hit_key(bucket: str, scope: str) -> str:
     return f"throttle:hits:{bucket}:{scope}"
 
 
-def check_blocked(bucket: str, scopes: list[str], limit: int) -> None:
+def _scope_limit(scope: str, default: int,
+                 limits: dict[str, int] | None) -> int:
+    if limits is None:
+        return int(default)
+    kind = scope.split(":", 1)[0]
+    return int(limits.get(kind, default))
+
+
+def check_blocked(bucket: str, scopes: list[str], limit: int,
+                  limits: dict[str, int] | None = None) -> None:
     """Raise `Throttled` if any scope is inside its block window.
 
-    When several scopes are blocked, the **latest expiry** wins and the
-    headers describe that same throttle (C-415/C-418). `limit` is the
-    threshold of the scope named by the request, which is the value C-422
-    requires in `X-RateLimit-Limit`.
+    ``limits`` maps scope kinds (``email``/``ip``) to their configured
+    thresholds.  The selected scope's threshold, not the request's first
+    scope, is used in the headers when several blocks are active.
     """
     now = _now()
-    active: list[tuple[int, int]] = []         # (reset_epoch, limit)
+    active: list[tuple[int, int, float]] = []  # (reset_epoch, limit, expiry)
     for scope in scopes:
-        expires_at = cache.get(_block_key(bucket, scope))
-        if expires_at and expires_at > now:
-            scope_limit = limit if scope.startswith("email:") else None
-            active.append((math.ceil(expires_at), scope_limit or limit))
+        block_key = _block_key(bucket, scope)
+        expires_at = cache.get(block_key)
+        if expires_at is not None and expires_at <= now:
+            cache.delete(block_key)
+            cache.delete(_hit_key(bucket, scope))
+            expires_at = None
+        if expires_at is not None:
+            active.append((
+                math.ceil(expires_at), _scope_limit(scope, limit, limits), expires_at,
+            ))
     if active:
-        reset_epoch, active_limit = max(active, key=lambda pair: pair[0])
-        retry_after = max(1, math.ceil(reset_epoch - now))
+        reset_epoch, active_limit, expiry = max(active, key=lambda row: row[2])
+        retry_after = max(1, math.ceil(expiry - now))
         raise Throttled(retry_after=retry_after, limit=active_limit,
                         reset_epoch=reset_epoch)
 
 
 def register_failure(bucket: str, scopes: list[str], limit: int,
-                     window_seconds: int) -> None:
-    """Count one failed attempt and start the block when the threshold is hit.
+                     window_seconds: int,
+                     limits: dict[str, int] | None = None) -> None:
+    """Count one failed attempt and start each scope's own fixed block.
 
-    A block that is already active is left untouched (C-406/C-409): the
-    expiry is never pushed forward by further attempts.
+    An active block is left untouched, and an expired block clears its old
+    rolling counter so the next attempt starts a fresh window (C-406–C-410).
     """
     now = _now()
     for scope in scopes:
         hit_key = _hit_key(bucket, scope)
+        block_key = _block_key(bucket, scope)
+        block_expiry = cache.get(block_key)
+        if block_expiry is not None and block_expiry > now:
+            continue
+        if block_expiry is not None:
+            cache.delete(block_key)
+            cache.delete(hit_key)
+        scope_limit = _scope_limit(scope, limit, limits)
         hits = cache.get(hit_key) or []
-        # Rolling window: drop attempts older than the window.
         hits = [t for t in hits if now - t < window_seconds]
         hits.append(now)
         cache.set(hit_key, hits, timeout=window_seconds + 1)
-        if len(hits) >= limit:
-            block_key = _block_key(bucket, scope)
-            if not cache.get(block_key):
-                cache.set(block_key, now + THROTTLE_BLOCK_SECONDS,
-                          timeout=THROTTLE_BLOCK_SECONDS)
-                # C-407/C-410: the counter resets when the block expires.
-                cache.delete(hit_key)
+        if len(hits) >= scope_limit:
+            cache.set(block_key, now + THROTTLE_BLOCK_SECONDS,
+                      timeout=THROTTLE_BLOCK_SECONDS)
+            # C-407/C-410: reset when the block expires, not at threshold.
+            cache.delete(hit_key)
 
 
 def clear(bucket: str, scopes: list[str]) -> None:
     """Successful login/registration clears the relevant counters (C-425/C-426)."""
     for scope in scopes:
         cache.delete(_hit_key(bucket, scope))
+        cache.delete(_block_key(bucket, scope))
 
 
 def seconds_until(epoch: int) -> int:

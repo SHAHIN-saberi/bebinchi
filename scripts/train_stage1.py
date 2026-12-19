@@ -116,8 +116,9 @@ def user_feature_lists(registry: dict, user_ages: dict[str, int | None]
 def read_interactions(path: Path) -> list[tuple[str, str, float]]:
     """`(user_id, title_id, weight)`.
 
-    `title_id` stays a **string**: catalogue ids are Wikidata QIDs (`Q11424`),
-    not integers, and parsing them as `int` would reject every real row.
+    `title_id` stays a **string**: canonical catalogue ids are UUID strings
+    (C-512), not integers, and parsing them as `int` would reject every real
+    row. Legacy fixtures may still contain source-qualified string IDs.
     """
     rows: list[tuple[str, str, float]] = []
     with path.open(encoding="utf-8-sig", newline="") as handle:

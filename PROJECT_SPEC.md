@@ -1,7 +1,7 @@
 # Project Specification — ببین‌چی
 
-**Specification status:** V1 DESIGN COMPLETE **AND APPROVED** (2026-12-02) — every V1 blocker is resolved in Section 16 (C-457–C-511); three items remain deferred post-V1 (C-509). **The user approved `طرح_نهایی_V1_فارسی_برای_تأیید.md`, so Section 16 is now the implementation authority (C-511).**  
-**Last updated:** 2026-12-02  
+**Specification status:** V1 DESIGN COMPLETE **AND APPROVED** (2026-12-02) — every V1 blocker is resolved in Section 16 (C-457–C-511); three items remain deferred post-V1 (C-509). C-512 is an approved post-closure catalogue-identity change. **The user approved `طرح_نهایی_V1_فارسی_برای_تأیید.md`, so Section 16 is now the implementation authority (C-511).**
+**Last updated:** 2026-12-18
 **Canonical language:** English Markdown. Persian explanations are available from the assistant on request.  
 **Agent policy:** [`AGENTS.md`](./AGENTS.md)  
 **Approved genre taxonomy:** [`GENRE_V1_TAXONOMY.md`](./GENRE_V1_TAXONOMY.md)
@@ -1357,7 +1357,7 @@ Preserve the field-specific release-year rules: Wikidata P577 for films/animated
 
 ## 16. V1 implementation design — all OPENs resolved (2026-12-02)
 
-**Authority.** This section is normative. It closes every entry in the §14 register: the 23 V1 blockers by decision, and the three deferred items (OPEN-001, OPEN-005, OPEN-028) by restating their deferral and its trigger. Each closure is a numbered decision (C-457–C-511) recorded with its rationale and evidence. A requirement stated here is implementable as written; where a number is a starting value rather than a measured constant, the text says so and names the validation step that may change it.
+**Authority.** This section is normative. It closes every entry in the §14 register: the 23 V1 blockers by decision, and the three deferred items (OPEN-001, OPEN-005, OPEN-028) by restating their deferral and its trigger. Each closure is a numbered decision (C-457–C-511, with post-closure C-512) recorded with its rationale and evidence. A requirement stated here is implementable as written; where a number is a starting value rather than a measured constant, the text says so and names the validation step that may change it.
 
 **What changed in authority, not in scope.** No new product feature, source family, dataset, model, package, or service is introduced. The closures use only the already-approved stack and data. Where an earlier decision left two compatible readings, this section picks one and records why.
 
@@ -1394,7 +1394,7 @@ Preserve the field-specific release-year rules: Wikidata P577 for films/animated
 | OPEN-027 | CLOSED | C-500, C-501 |
 | OPEN-028 | Deferred post-V1 (unchanged) | C-509 |
 
-Cross-cutting records: C-502 (chronology), C-503 (cascade vs. weighted fusion), C-504 (proposal-form versions and PDF overlay), C-505 (anime semantics), C-506 (stale survey and film-only fallback wording), C-507 (change control after closure), C-508 (definition of done), C-510 (the source appendix in §16.22).
+Cross-cutting records: C-502 (chronology), C-503 (cascade vs. weighted fusion), C-504 (proposal-form versions and PDF overlay), C-505 (anime semantics), C-506 (stale survey and film-only fallback wording), C-507 (change control after closure), C-508 (definition of done), C-510 (the source appendix in §16.22), C-512 (deterministic catalogue identifiers).
 
 ### 16.2 Repository layout and module decomposition (C-457)
 
@@ -1528,8 +1528,8 @@ Two OS users: `neo4j` (uid 7474, from the Neo4j image) owns the graph directory;
 | Entity | Type | Format / rule |
 |---|---|---|
 | Account | UUIDv4 (C-104) | property `id` in Neo4j `:User`, column `id` in SQLite; the same value in both stores (C-103/C-105) |
-| Title | UUIDv4 | Neo4j `:Title.id`; SQLite mirror column `title_id` uses the same string for joins and ordering |
-| Person | UUIDv4 | `:Person.id`; credits hang off this, never off a source QID |
+| Title | UUIDv5 (C-512) | Neo4j `:Title.id`; SQLite mirror column `title_id` uses the same string for joins and ordering |
+| Person | UUIDv5 (C-512) | `:Person.id`; credits hang off this, never off a source QID |
 | External alias | string | `source` + `source_id`, e.g. `wikidata:Q1004318`, `movielens:1`, `imdb:tt0111161`, `tvmaze:82`, `omdb:tt0111161`; unique per `(source, source_id)` |
 | InteractionEvent | UUIDv4 | `:InteractionEvent.id` |
 | Exposure | UUIDv4 | `:Exposure.id`, one per recommendation batch render, one `SHOWN` event per item |
@@ -1594,13 +1594,15 @@ One graph. Content side: works, people, labels, ratings aggregates. User side: f
 
 **Content node properties.**
 
-`:Title` — `id` (UUID string, unique), `title_fa` (nullable), `title_original`, `title_en` (nullable), `release_year` (integer, nullable), `release_date` (ISO date, nullable), `release_date_precision` (`day|year|null`), `runtime_minutes` (integer, nullable), `synopsis_fa` (nullable), `synopsis_en` (nullable), `content_type` (`film|series|animation`), `animation_subtype` (`feature|series|null`), `source_primary`, `source_version`, `created_at_utc`, `updated_at_utc`.
+`:Title` — `id` (lowercase UUIDv5 string for imported Wikidata titles, unique; see C-512), `title_fa` (nullable), `title_original`, `title_en` (nullable), `release_year` (integer, nullable), `release_date` (ISO date, nullable), `release_date_precision` (`day|year|null`), `runtime_minutes` (integer, nullable), `synopsis_fa` (nullable), `synopsis_en` (nullable), `content_type` (`film|series|animation`), `animation_subtype` (`feature|series|null`), `source_primary`, `source_version`, `created_at_utc`, `updated_at_utc`.
 
-`:Person` — `id`, `name_fa` (nullable), `name_en`, `source_primary`, `source_version`.
+`:Person` — `id` (lowercase UUIDv5 string for imported Wikidata people, unique; see C-512), `name_fa` (nullable), `name_en`, `source_primary`, `source_version`.
 
 Vocabulary nodes (`:Genre`, `:Subgenre`, `:Mood`, `:Advisory`, `:AgeRating`) all carry `key` (the stable slug used in feature strings, unique per label) and `label_fa`; `:Genre`/`:Subgenre` also carry `label_en` and `definition`. `:AgeRating.key` is `<authority>:<region>:<band>:<raw_label_slug>`, which is what makes the uniqueness constraint meaningful.
 
 `:ExternalAlias` — `source`, `source_id`, `attached_at_utc`, `match_method` (`exact_id|reviewed`), `reviewed_by` (nullable). It is attached with `(:Title)-[:HAS_ALIAS]->(:ExternalAlias)` or `(:Person)-[:HAS_ALIAS]->(:ExternalAlias)`. No alias exists on a node before a verified match (C-467).
+
+**Catalogue identifier derivation (C-512).** For an imported Wikidata QID `Q...`, the canonical identifier is `str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:wikidata:Q..."))`. The QID is not the canonical `id`; it is retained as a `wikidata` `ExternalAlias` (and, where applicable, in the generated source-QID crosswalk). The same derivation is used for title, person, credit, and series references so re-imports are reproducible. Legacy random UUIDv4 values in `id_map.json` are replaced by these deterministic values. Re-import is required for already persisted catalogue data; this change does not silently rewrite existing Neo4j nodes or SQLite `title_id` values. This change supersedes the title/person UUID-generation portions of C-102/C-104/C-105 only; first-party account, event, exposure, rating, and comment identifiers retain their existing UUIDv4 rules.
 
 `:RecommendationRun` — `snapshot_id`, `user_key`, `created_at_utc`, `model_version`; edges `(:RecommendationRun)-[:RANKED {position, p, stage1_rank, reason_codes}]->(:Title)`. It exists so a served list can be reproduced and audited after the fact; it is not used to compute recommendations.
 
@@ -2125,7 +2127,7 @@ V1 is done when all of the following are true, each with evidence:
 9. Keyboard-only completion of the acceptance journey, and the ten accessibility criteria of 16.11 verified by their tests.
 10. The thesis builds from `docs/thesis/` in the university template, and every number in it traces to `docs/evaluation.md` and a commit.
 
-### 16.21 Decision records C-457–C-511
+### 16.21 Decision records C-457–C-512
 
 Each row states the decision, its basis, and the evidence or reasoning that supports it. "Selected by the agent under the 2026-12-02 delegation" is the provenance for every row in this table; none is a user click.
 
@@ -2186,6 +2188,7 @@ Each row states the decision, its basis, and the evidence or reasoning that supp
 | C-509 | OPEN-001, OPEN-005 and OPEN-028 stay deferred with their triggers unchanged; nothing in §16 depends on them. | V1 is local-only (C-456); the design deliberately uses no hosted persistence, registry, URL, or remote CI, so the deferral costs nothing. Triggers remain: branding before any public release; persistence before any non-local deployment; Hamravesh before any hosted target. |
 | C-510 | Add §16.22: a source row for every technical claim in §16, plus an explicit statement of what the numbers are *not*. | The project rule is that no claim stands without a source. Twenty-plus claims had sources in the review trail but not in the normative text; a reviewer could not verify them from `PROJECT_SPEC.md` alone. The two stated limits (counts are of the supplied snapshot; thresholds are pre-registered engineering targets) prevent the appendix from being read as borrowed benchmark evidence. |
 | C-511 | Record the user's 2026-12-02 approval of §16 and treat it as the implementation authority; implementation proceeds in the C-508 increments under C-507's change control. | The approval is the gate C-507 §3 defined: before it, §16 was a complete but unapproved design; after it, every table, schema, parameter and copy string in §16 authorises code. Recorded with the user's own wording so the provenance is unambiguous. Nothing else changed in scope. |
+| C-512 | For imported Wikidata titles and people, derive canonical `id` as UUIDv5(`NAMESPACE_URL`, `urn:wikidata:<QID>`); retain the QID as an external alias and regenerate legacy random ID-map entries. First-party account and event identifier rules are unchanged. | CONFIRMED by the user on 2026-12-18 under C-507. This supersedes only the title/person UUID-generation portions of C-102/C-104/C-105, making catalogue imports reproducible while preserving the source identifier for verified joins. |
 
 ### 16.22 Evidence sources for the design choices
 
@@ -2203,6 +2206,7 @@ The design above is not sourced from intuition. Each row names the claim and the
 | One process per container is the default guidance; multi-process wrappers need explicit signal forwarding, child reaping and ordered shutdown, and the naive wrapper example is documented as naive | Docker, <https://docs.docker.com/engine/containers/multi-service_container/>; <https://www.mironsoft.de/en/blog/docker-one-process-per-container-when-the-rule-helps-and-when-it-doesnt> |
 | Neo4j Community `neo4j-admin database dump`/`load` is offline-only and excludes DBMS users/roles; the online backup command is Enterprise-only | <https://neo4j.com/docs/operations-manual/5/backup-restore/offline-backup/>; <https://neo4j.com/docs/operations-manual/5/backup-restore/restore-dump/> |
 | Neo4j 5 constraint and index syntax (`CREATE CONSTRAINT … REQUIRE … IS UNIQUE`, composite `(a,b)`, `CREATE INDEX … FOR … ON`) | <https://neo4j.com/docs/cypher-cheat-sheet/5/all> |
+| UUIDv5 deterministically derives a UUID from a namespace and name; the importer’s namespace/name pair is an explicit project choice under C-512 | Python `uuid` documentation, <https://docs.python.org/3/library/uuid.html#uuid.uuid5>; RFC 4122, §4.3 |
 | Offset pagination loses or duplicates rows under concurrent writes; keyset/cursor pagination needs a unique, indexed ordering key — which is why the recommendation and comment cursors carry a snapshot and an id tie-break | <https://dev.to/libme/why-page-500-is-slow-and-shows-duplicate-rows-offset-vs-keyset-pagination-32jl>; Django REST Framework pagination docs <https://www.django-rest-framework.org/api-guide/pagination/> |
 | DRF throttling returns 429 with `Retry-After`, and scoped throttles are the documented mechanism for per-scope limits | <https://www.django-rest-framework.org/api-guide/throttling/>; <https://unwiredlearning.com/blog/drf-throttling-guide> |
 | `SESSION_COOKIE_HTTPONLY=True`; `CSRF_COOKIE_HTTPONLY` must stay `False` when the SPA reads the CSRF token; `SameSite=Lax` for sessions and `Strict` for the CSRF cookie | Django settings reference <https://docs.djangoproject.com/en/5.2/ref/settings/>; <https://www.sitepoint.com/secure-cookies-samesite-reference/> |

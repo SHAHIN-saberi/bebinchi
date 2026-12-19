@@ -109,6 +109,37 @@ def test_moods_keep_intensity_and_drop_nameless(loader) -> None:
     assert row["moods"] == [{"key": "dark", "intensity": 7, "confidence": None}]
 
 
+def test_loader_and_repository_share_taxonomy_and_credit_contract(loader, monkeypatch) -> None:
+    """The write queries must use the same graph vocabulary as API reads."""
+    from apps.api.catalog import repository
+
+    captured = {}
+
+    def capture_query(query, **params):
+        captured["query"] = query
+        return []
+
+    monkeypatch.setattr(repository, "_run", capture_query)
+    repository.get_title("00000000-0000-0000-0000-000000000000")
+    read_query = captured["query"]
+    assert "HAS_GENRE|HAS_SUBGENRE|HAS_AUDIENCE" in read_query
+    assert "DIRECTED|ACTED_IN|VOICE_ACTED_IN" in read_query
+    assert "MERGE (node:Genre {key: g.key})" in loader.GENRE_QUERY
+    assert "MERGE (node:Subgenre {key: g.key})" in loader.SUBGENRE_QUERY
+    assert "MERGE (node:Audience {key: g.key})" in loader.AUDIENCE_QUERY
+    assert "MERGE (t)-[r:DIRECTED]->(p)" in loader.DIRECTOR_QUERY
+    assert "MERGE (t)-[r:ACTED_IN]->(p)" in loader.CAST_QUERY
+    assert "MERGE (t)-[r:VOICE_ACTED_IN]->(p)" in loader.VOICE_QUERY
+
+
+@pytest.mark.parametrize("label", ["Film", "Series", "Animation"])
+def test_type_label_filter_precedes_set(loader, label: str) -> None:
+    """A mismatched type must not receive a label before its WHERE filter."""
+    query = loader.TYPE_LABEL_QUERIES[label]
+    assert f"SET t:{label}" in query
+    assert query.index("WHERE row.content_type") < query.index(f"SET t:{label}")
+
+
 def test_dry_run_writes_nothing(tmp_path: Path, loader, capsys) -> None:
     catalogue = tmp_path / "cat.json"
     catalogue.write_text(json.dumps([base_record()]), encoding="utf-8")

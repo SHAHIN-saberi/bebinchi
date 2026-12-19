@@ -35,6 +35,7 @@ import csv
 import json
 import re
 import sys
+import uuid
 from collections import Counter
 from pathlib import Path
 
@@ -154,7 +155,7 @@ WIKIDATA_MOOD_MAP: dict[str, str] = {
 def split_values(value: str | None) -> list[str]:
     """Split a pipe-separated cell, keeping only well-formed Wikidata QIDs."""
     return [
-        part for part in (value or "").split("|")
+        part.strip() for part in (value or "").split("|")
         if QID.match(part.strip())
     ]
 
@@ -188,9 +189,54 @@ def first_runtime(value: str | None) -> int | None:
     return None
 
 
-def qids_to_ids(qids: list[str], labels: dict[str, str]) -> list[str]:
-    """Projects store the QID itself as the stable id — never a display name."""
-    return qids
+# C-512: canonical catalogue IDs are deterministic UUIDv5 values.  The
+# source-qualified URN keeps titles and people in the Wikidata namespace while
+# the QID itself remains an ExternalAlias, never the API identifier.
+CATALOG_ID_NAMESPACE = uuid.NAMESPACE_URL
+_STANDALONE_IDS: dict[str, str] = {}
+
+
+def _is_uuid(value: object) -> bool:
+    """Return whether *value* is a lowercase RFC 4122 UUID string."""
+    try:
+        parsed = uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return str(parsed) == str(value).lower()
+
+
+def canonical_id(source_id: str) -> str:
+    """Return the stable UUIDv5 for a source-qualified Wikidata identifier."""
+    return str(uuid.uuid5(CATALOG_ID_NAMESPACE, f"urn:wikidata:{source_id}"))
+
+
+def qids_to_ids(
+    qids: list[str], labels: dict[str, str], id_map: dict[str, str] | None = None,
+) -> list[str]:
+    """Return deterministic UUIDv5 IDs, retaining the old call signature.
+
+    ``labels`` is retained for compatibility with the old crosswalk caller;
+    labels are display values and are never used as identifiers.  An explicit
+    map is updated with the canonical values, including when it contains a
+    legacy random UUID, so an old map cannot defeat determinism.
+    """
+    del labels
+    mapping = id_map if id_map is not None else _STANDALONE_IDS
+    return [_new_id(mapping, qid) for qid in qids]
+
+
+def _new_id(mapping: dict[str, str] | None, source_id: str) -> str:
+    """Allocate and retain the canonical UUIDv5 for a source entity.
+
+    Mutating a supplied map is intentional: a title and a series reference,
+    or several credits to one person, must use the same value.  Existing
+    values are replaced when necessary so legacy UUIDv4 maps migrate to the
+    deterministic contract instead of being reused.
+    """
+    target = mapping if mapping is not None else _STANDALONE_IDS
+    allocated = canonical_id(source_id)
+    target[source_id] = allocated
+    return allocated
 
 
 class Review:
@@ -200,6 +246,7 @@ class Review:
         self.media: Counter[str] = Counter()
         self.genres: Counter[str] = Counter()
         self.moods: Counter[str] = Counter()
+        self.media_details: list[dict] = []
 
     def rows(self) -> list[dict]:
         rows: list[dict] = []
@@ -212,34 +259,53 @@ class Review:
                 rows.append({"kind": kind, "value": value, "titles": count})
         return rows
 
+    def media_review(self, row: dict, reason: str) -> None:
+        """Keep a row-level reason for the operator's media review queue."""
+        self.media_details.append({
+            "qid": (row.get("qid") or "").strip(),
+            "title_en": (row.get("title_en") or "").strip(),
+            "media_types": row.get("media_types") or "",
+            "reason": reason,
+        })
 
-def resolve_media_type(cell: str, review: Review) -> tuple[str, str | None] | None:
-    """First media type the approved map knows; unmapped values go to review.
 
-    A work may carry several `instance of` values (`animated film` *and*
-    `film`). The most specific one wins, which the map order encodes: an
-    animation entry before its plain-film parent.
+def resolve_media_type(
+    cell: str, review: Review, row: dict | None = None,
+) -> tuple[str, str | None] | None:
+    """Resolve exactly one native type, or send the row to review (C-468).
+
+    Precedence is deliberately not used: ``film|animated film`` and every
+    other multi-type row are ambiguous source data, not an instruction to
+    choose a preferred label.  Unknown values are reviewed as well.
     """
-    # Wikidata writes human labels ("animated film"); the approved map is keyed
-    # by machine names ("animated_film"). Normalising here is a spelling
-    # bridge, not a guess: the word still has to be in the map to resolve.
-    candidates = [
-        value.strip().lower().replace(" ", "_").replace("-", "_")
-        for value in (cell or "").split("|") if value.strip()
-    ]
+    def normalise(value: str) -> str:
+        return value.strip().lower().replace("-", "_").replace(" ", "_")
+
+    # TVmaze uses ``Talk Show`` while the approved map contains that spelling;
+    # normalise both sides rather than accidentally rejecting a valid value.
+    media_map = {normalise(key): value for key, value in media_taxonomy.MEDIA_TYPE_MAP.items()}
+    candidates = [normalise(value) for value in (cell or "").split("|") if value.strip()]
     resolved: list[tuple[str, str | None]] = []
+    unknown: list[str] = []
     for value in candidates:
-        mapped = media_taxonomy.MEDIA_TYPE_MAP.get(value)
+        mapped = media_map.get(value)
         if mapped:
-            resolved.append(mapped)
+            if mapped not in resolved:
+                resolved.append(mapped)
         else:
-            review.media[value] += 1
-    if not resolved:
+            unknown.append(value)
+    if unknown or len(resolved) != 1:
+        reason = (
+            "multiple native media types"
+            if len(resolved) > 1 else "unmapped native media type"
+        )
+        # Count one review row per source cell.  In particular, a single
+        # unknown value must not be counted once as a value and again as the
+        # whole cell.
+        review.media["|".join(candidates) or "(empty)"] += 1
+        if row is not None:
+            review.media_review(row, reason)
         return None
-    # `animation` is more specific than `film`; otherwise the first mapped wins.
-    for mapped in resolved:
-        if mapped[0] == media_taxonomy.CONTENT_TYPE_ANIMATION:
-            return mapped
     return resolved[0]
 
 
@@ -270,12 +336,20 @@ def resolve_genres(qids: list[str], labels: list[str], review: Review) -> list[d
     found: list[dict] = []
     seen: set[str] = set()
 
-    def accept(key: str) -> None:
+    def accept(key: str, raw_label: str | None = None) -> None:
         if key in seen:
             return
         seen.add(key)
         # Presence only: Wikidata has no intensity statement (see module docstring).
-        found.append({"key": key, "intensity": None})
+        found.append({
+            "key": key,
+            "intensity": None,
+            "confidence": "low",
+            "source": "wikidata",
+            "method": "source_label",
+            "layer": genre_taxonomy.layer_for(key) or "genre",
+            "source_label": raw_label,
+        })
 
     def approved(label: str) -> str | None:
         key = WIKIDATA_GENRE_MAP.get(label.lower())
@@ -311,7 +385,7 @@ def resolve_genres(qids: list[str], labels: list[str], review: Review) -> list[d
             if key is None:
                 review.genres[label] += 1
             elif usable:
-                accept(key)
+                accept(key, label)
             else:
                 # Counts disagree, so position is meaningless and assigning
                 # this label to a QID would be a guess (C-468).
@@ -328,49 +402,154 @@ def resolve_moods(labels: list[str], review: Review) -> list[dict]:
         if key is None:
             review.moods[label] += 1
             continue
-        if key not in mood_taxonomy.MOODS or key in seen:
+        if key not in mood_taxonomy.MOODS:
+            review.moods[label] += 1
+            continue
+        if key in seen:
             continue
         seen.add(key)
-        found.append({"key": key, "intensity": None})
+        found.append({
+            "key": key,
+            "intensity": None,
+            "confidence": "low",
+            "source": "wikidata",
+            "method": "source_label",
+            "source_label": label,
+        })
     return found
 
 
-def build_record(row: dict, labels: dict[str, str], review: Review) -> dict | None:
-    resolved = resolve_media_type(row.get("media_types", ""), review)
+def build_record(
+    row: dict,
+    labels: dict[str, str],
+    review: Review,
+    *,
+    title_ids: dict[str, str] | None = None,
+    person_ids: dict[str, str] | None = None,
+) -> dict | None:
+    """Build one canonical record without inventing source facts.
+
+    ``title_ids`` and ``person_ids`` are populated by ``main`` in a first
+    pass.  They make the deterministic UUIDv5 stable across all rows and
+    credits; standalone callers get the same canonical values.  Raw QIDs are
+    retained in ``aliases``/``person_aliases`` for verified crosswalk joins
+    only.
+    """
+    resolved = resolve_media_type(row.get("media_types", ""), review, row)
     if resolved is None:
-        return None                       # unusable without a media type
+        return None                       # unusable/ambiguous without one type
     content_type, subtype = resolved
 
     title = (row.get("title_en") or "").strip()
-    if not title:
+    source_qid = (row.get("qid") or "").strip()
+    if not title or not QID.match(source_qid):
         return None
 
     series_qids = split_values(row.get("series_qids"))
+    director_qids = split_values(row.get("director_qids"))
+    actor_qids = split_values(row.get("cast_member_qids"))
+    voice_qids = split_values(row.get("voice_actor_qids"))
+
+    # Credits and series references use the same canonical ID allocator as the
+    # title.  In particular, a person appearing as both actor and voice actor
+    # has one Person node, while the two relationships retain distinct roles.
+    def person(qid: str) -> str:
+        return _new_id(person_ids, qid)
+
+    director_ids = [person(qid) for qid in director_qids]
+    actor_ids = [person(qid) for qid in actor_qids]
+    voice_actor_ids = [person(qid) for qid in voice_qids]
+    person_aliases: list[dict] = []
+    seen_people: set[str] = set()
+    for qid in director_qids + actor_qids + voice_qids:
+        if qid in seen_people:
+            continue
+        seen_people.add(qid)
+        person_aliases.append({
+            "id": person(qid),
+            "source": "wikidata",
+            "source_id": qid,
+            "name_en": labels.get(qid),
+            "name_fa": labels.get(qid),
+            "match_method": "exact_id",
+        })
+
+    genres = resolve_genres(
+        split_values(row.get("genre_qids")),
+        split_labels(row.get("genres_en")), review,
+    )
+    if content_type == media_taxonomy.CONTENT_TYPE_ANIMATION:
+        # A medium is not independent evidence of the animation tradition.
+        genres = [genre for genre in genres if genre.get("key") != "animation"]
+
+    mood_labels = split_labels(row.get("moods_en") or row.get("mood_labels"))
+    if not mood_labels:
+        for qid in split_values(row.get("mood_qids")):
+            label = labels.get(qid)
+            if label:
+                mood_labels.append(label)
+            else:
+                review.moods[qid] += 1
+
+    aliases = [{
+        "source": "wikidata", "source_id": source_qid, "match_method": "exact_id",
+    }]
+    for source, field in (("imdb", "imdb_ids"), ("tmdb", "tmdb_ids"),
+                          ("movielens", "movielens_ids")):
+        aliases.extend(
+            {"source": source, "source_id": value, "match_method": "reviewed"}
+            for value in split_labels(row.get(field))
+        )
+    # A single-valued fixture field is common in hand-authored catalogues.
+    if row.get("movielens_id"):
+        aliases.append({
+            "source": "movielens", "source_id": str(row["movielens_id"]),
+            "match_method": "reviewed",
+        })
+
+    series_refs = [
+        {
+            "id": _new_id(title_ids, qid),
+            "source": "wikidata",
+            "source_id": qid,
+            "title_en": labels.get(qid),
+        }
+        for qid in series_qids
+    ]
     record = {
-        "id": row["qid"].strip(),
+        "id": _new_id(title_ids, source_qid),
+        "source_id": source_qid,
+        "aliases": aliases,
         "title_en": title,
-        # External IDs are retained solely to build a vetted MovieLens
-        # interaction crosswalk; they are not used as catalogue identifiers.
+        "title_original": (row.get("title_original") or title).strip(),
+        "title_fa": (row.get("title_fa") or None),
         "imdb_ids": split_labels(row.get("imdb_ids")),
         "tmdb_ids": split_labels(row.get("tmdb_ids")),
-        "title_original": title,          # the seed has one label only
-        "title_fa": None,                 # no Persian label in this source
         "content_type": content_type,
         "animation_subtype": subtype,
         "release_year": first_year(row.get("release_dates")),
         "runtime_minutes": first_runtime(row.get("runtime_minutes")),
-        "genres": resolve_genres(split_values(row.get("genre_qids")),
-                                split_labels(row.get("genres_en")), review),
-        "moods": resolve_moods([], review),
-        "age_band": None,                 # review decision, never inferred
+        "genres": genres,
+        "moods": resolve_moods(mood_labels, review),
+        "age_band": row.get("age_band") or None,
         "languages": split_values(row.get("language_qids")),
         "countries": split_values(row.get("country_qids")),
-        "directors": split_values(row.get("director_qids")),
-        "cast": split_values(row.get("cast_member_qids"))
-                + split_values(row.get("voice_actor_qids")),
-        # One series membership is enough for the `series_flag` feature; a
-        # work in several series keeps the first so the record stays scalar.
-        "series_id": series_qids[0] if series_qids else None,
+        "source_primary": "wikidata",
+        "source_version": row.get("snapshot_date") or None,
+        # Canonical lists are what the model feature builder and loader consume.
+        "directors": director_ids,
+        "cast": actor_ids + voice_actor_ids,
+        "director_ids": director_ids,
+        "actor_ids": actor_ids,
+        "voice_actor_ids": voice_actor_ids,
+        # Keep source-qualified QIDs separately for audit and verified joins;
+        # never put them back into the canonical credit/list fields.
+        "director_qids": director_qids,
+        "cast_member_qids": actor_qids,
+        "voice_actor_qids": voice_qids,
+        "person_aliases": person_aliases,
+        "series_id": series_refs[0]["id"] if series_refs else None,
+        "series_refs": series_refs,
     }
     return record
 
@@ -385,7 +564,12 @@ def main(argv: list[str] | None = None) -> int:
                         default=REPO_ROOT / "data" / "derived" / "catalogue.json")
     parser.add_argument("--review-dir", type=Path,
                         default=REPO_ROOT / "data" / "review")
+    parser.add_argument(
+        "--id-map", type=Path, default=None,
+        help="persistent source-QID to canonical-UUID map (default: beside --out)",
+    )
     args = parser.parse_args(argv)
+    id_map_path = args.id_map or args.out.parent / "id_map.json"
 
     if not args.seed.is_file():
         print(f"seed not found: {args.seed}", file=sys.stderr)
@@ -397,15 +581,51 @@ def main(argv: list[str] | None = None) -> int:
             labels = {row["qid"]: row["label_en"] for row in csv.DictReader(handle)}
 
     review = Review()
+    with args.seed.open(encoding="utf-8-sig", newline="") as handle:
+        seed_rows = list(csv.DictReader(handle))
+
+    # C-512 derives canonical IDs from the source-qualified URN.  Persist the
+    # crosswalk for audit/legacy migration, not as a substitute for derivation:
+    # a legacy random UUID is overwritten rather than silently reusing a new
+    # value on every import.
+    stored_ids: dict[str, str] = {}
+    if id_map_path.is_file():
+        try:
+            stored_ids = json.loads(id_map_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"could not read id map {id_map_path}: {exc}", file=sys.stderr)
+            return 1
+        if not isinstance(stored_ids, dict) or any(
+            not isinstance(key, str) or not _is_uuid(value)
+            for key, value in stored_ids.items()
+        ):
+            print(f"id map must map source QIDs to UUID strings: {id_map_path}", file=sys.stderr)
+            return 1
+
+    source_qids: set[str] = set()
+    person_qids: set[str] = set()
+    for row in seed_rows:
+        qid = (row.get("qid") or "").strip()
+        if QID.match(qid):
+            source_qids.add(qid)
+        source_qids.update(split_values(row.get("series_qids")))
+        for field in ("director_qids", "cast_member_qids", "voice_actor_qids"):
+            person_qids.update(split_values(row.get(field)))
+    for qid in sorted(source_qids | person_qids):
+        stored_ids[qid] = canonical_id(qid)
+    title_ids = {qid: stored_ids[qid] for qid in source_qids}
+    person_ids = {qid: stored_ids[qid] for qid in person_qids}
+
     records: list[dict] = []
     skipped = 0
-    with args.seed.open(encoding="utf-8-sig", newline="") as handle:
-        for row in csv.DictReader(handle):
-            record = build_record(row, labels, review)
-            if record is None:
-                skipped += 1
-                continue
-            records.append(record)
+    for row in seed_rows:
+        record = build_record(
+            row, labels, review, title_ids=title_ids, person_ids=person_ids,
+        )
+        if record is None:
+            skipped += 1
+            continue
+        records.append(record)
 
     if not records:
         print("no usable records: check the seed's media_types column", file=sys.stderr)
@@ -413,11 +633,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # Deterministic order: the registry copies it as the item index, so a
     # re-run on the same input must produce the same file.
-    records.sort(key=lambda record: record["id"])
+    # Sort by the stable source key, not by a freshly allocated UUID.  The
+    # output order therefore remains reproducible even on the first run.
+    records.sort(key=lambda record: record["source_id"])
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(
         json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    id_map_path.parent.mkdir(parents=True, exist_ok=True)
+    id_map_path.write_text(
+        json.dumps(stored_ids, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
     )
 
     rows = review.rows()
@@ -430,6 +657,14 @@ def main(argv: list[str] | None = None) -> int:
         writer = csv.DictWriter(handle, fieldnames=["kind", "value", "titles"])
         writer.writeheader()
         writer.writerows(rows)
+    # The media queue is a required artifact even when it has only a header;
+    # operators can then distinguish "nothing to review" from "not generated".
+    media_target = args.review_dir / "media_type_review.csv"
+    with media_target.open("w", encoding="utf-8", newline="") as handle:
+        fields = ["qid", "title_en", "media_types", "reason"]
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(review.media_details)
 
     print(f"wrote {args.out}")
     print(f"  titles:        {len(records)}")

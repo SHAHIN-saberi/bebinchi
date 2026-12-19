@@ -93,6 +93,7 @@ class RegisterView(APIView):
         throttles.clear("register", scopes)
         login(request, user, backend="django.contrib.auth.backends.ModelBackend")
         request.session.cycle_key()
+        request.session["_bbchi_session_created_at"] = timezone.now().isoformat()
         return Response(_profile_payload(user), status=status.HTTP_201_CREATED)
 
 
@@ -108,8 +109,14 @@ class LoginView(APIView):
 
         email_key = email_throttle_key(serializer.validated_data["email"])
         scopes = throttles.login_scopes(email_key, ip)
+        login_limits = {
+            "email": settings.THROTTLE_LOGIN_PER_EMAIL,
+            "ip": settings.THROTTLE_LOGIN_PER_IP,
+        }
         try:
-            throttles.check_blocked("login", scopes, settings.THROTTLE_LOGIN_PER_EMAIL)
+            throttles.check_blocked(
+                "login", scopes, settings.THROTTLE_LOGIN_PER_EMAIL, login_limits
+            )
         except throttles.Throttled as exc:
             return exc.as_response(Response)
 
@@ -125,13 +132,14 @@ class LoginView(APIView):
             # Unknown email and wrong password are indistinguishable (C-430).
             throttles.register_failure(
                 "login", scopes, settings.THROTTLE_LOGIN_PER_EMAIL,
-                settings.THROTTLE_WINDOW_SECONDS,
+                settings.THROTTLE_WINDOW_SECONDS, login_limits,
             )
             return error_response(MSG_LOGIN_FAILED, status.HTTP_400_BAD_REQUEST)
 
         throttles.clear("login", scopes)
         login(request, user, backend="django.contrib.auth.backends.ModelBackend")
         request.session.cycle_key()
+        request.session["_bbchi_session_created_at"] = timezone.now().isoformat()
         return Response(_profile_payload(user), status=status.HTTP_200_OK)
 
 

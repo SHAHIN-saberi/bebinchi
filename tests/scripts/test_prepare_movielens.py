@@ -2,8 +2,8 @@
 
 MovieLens is a 0.5–5.0 half-star scale. Thresholding it directly against the
 project's 1–10 cut-offs would make *every* rating negative, and the model would
-train on a file where nothing was liked. These tests pin the rescale and the
-neutral band that keeps 4.5 stars out of both classes.
+train on a file where nothing was liked. These tests pin the linear rescale
+and the neutral band between the converted 4 and 6 thresholds.
 """
 
 from __future__ import annotations
@@ -42,22 +42,26 @@ def test_half_star_is_negative(converter) -> None:
     assert converter.project_weight(0.5) == -1.0
 
 
-def test_two_stars_is_exactly_the_negative_boundary(converter) -> None:
-    """2.0 stars doubles to 4.0, the approved negative cut-off (inclusive)."""
-    assert converter.project_weight(2.0) == -1.0
+def test_converted_negative_boundary_is_inclusive(converter) -> None:
+    """2.3 stars maps to 4.0, the approved negative cut-off (inclusive)."""
+    assert converter.movie_lens_to_ten(2.3) == pytest.approx(4.0)
+    assert converter.project_weight(2.3) == -1.0
 
 
 def test_neutral_band_is_dropped(converter) -> None:
-    """2.5 stars doubles to 5.0 — between the thresholds, so neither class."""
+    """Converted values strictly between 4 and 6 are neither class."""
     assert converter.project_weight(2.5) is None
+    assert converter.project_weight(3.0) is None
     assert converter.project_weight(4.5) == 1.0
-    assert converter.project_weight(3.0) == 1.0
+    assert converter.project_weight(3.2) == 1.0  # converted value is 6.0
 
 
-def test_thresholds_are_the_approved_ones(converter) -> None:
+def test_thresholds_and_linear_scale_are_the_approved_ones(converter) -> None:
     assert converter.POSITIVE_AT == 6.0
     assert converter.NEGATIVE_AT == 4.0
-    assert converter.STAR_TO_TEN == 2.0
+    assert converter.movie_lens_to_ten(0.5) == 0.0
+    assert converter.movie_lens_to_ten(5.0) == 10.0
+    assert converter.movie_lens_to_ten(2.75) == pytest.approx(5.0)
 
 
 def test_end_to_end_writes_a_trainable_file(tmp_path: Path, converter) -> None:

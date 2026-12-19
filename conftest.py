@@ -1,9 +1,9 @@
 """Test bootstrap shared by `tests/api/` (§16.2).
 
-Test settings are the production settings with two deliberate overrides:
+Test settings are the production settings with test-only values:
 
-* an insecure secret is allowed **only** in tests (the process refuses to
-  start without one otherwise, which is the behaviour we want in production);
+* fixed synthetic secrets satisfy the same startup validation used in
+  production; no insecure-development bypass exists;
 * a temporary data root keeps the developer's `var/` untouched.
 
 Nothing here weakens an approved rule. `C-458` requires the suite to run
@@ -20,7 +20,6 @@ import tempfile
 # *before* pytest-django's own setup hook reads this file's later lines. Keep
 # every environment assignment at the very top and assign (not `setdefault`
 # after an import) so the settings import sees them.
-os.environ["BBCHI_ALLOW_INSECURE_DEV"] = "1"
 os.environ["BBCHI_SECRET_KEY"] = "test-only-secret-not-for-any-deployment"
 os.environ["BBCHI_NEO4J_PASSWORD"] = "test-graph-password"
 os.environ.setdefault("BBCHI_DATA_ROOT", tempfile.mkdtemp(prefix="bbchi-test-"))

@@ -35,18 +35,25 @@ CONSTRAINTS: tuple[str, ...] = (
     "CREATE CONSTRAINT age_rating_key IF NOT EXISTS FOR (a:AgeRating) REQUIRE a.key IS UNIQUE",
     "CREATE CONSTRAINT alias_unique IF NOT EXISTS FOR (a:ExternalAlias) "
     "REQUIRE (a.source, a.source_id) IS UNIQUE",
-    "CREATE CONSTRAINT run_key IF NOT EXISTS FOR (r:RecommendationRun) "
+    "CREATE CONSTRAINT recommendation_run_key IF NOT EXISTS FOR (r:RecommendationRun) "
     "REQUIRE (r.snapshot_id, r.user_key) IS UNIQUE",
 )
 
 INDEXES: tuple[str, ...] = (
     "CREATE INDEX title_type IF NOT EXISTS FOR (t:Title) ON (t.content_type)",
     "CREATE INDEX title_year IF NOT EXISTS FOR (t:Title) ON (t.release_year)",
-    "CREATE INDEX event_time IF NOT EXISTS FOR (e:InteractionEvent) ON (e.created_at_utc)",
+    "CREATE INDEX event_user_time IF NOT EXISTS FOR (e:InteractionEvent) ON (e.created_at_utc)",
     "CREATE INDEX event_type IF NOT EXISTS FOR (e:InteractionEvent) ON (e.event_type)",
     "CREATE INDEX alias_source IF NOT EXISTS FOR (a:ExternalAlias) ON (a.source)",
     "CREATE INDEX run_user IF NOT EXISTS FOR (r:RecommendationRun) ON (r.user_key, r.created_at_utc)",
+    "CREATE INDEX rating_for_time IF NOT EXISTS FOR (r:Rating) ON (r.created_at_utc)",
 )
+
+REQUIRED_CONSTRAINT_NAMES = frozenset({
+    "title_id", "person_id", "user_id", "event_id", "rating_id", "exposure_id",
+    "genre_key", "subgenre_key", "mood_key", "advisory_key", "age_rating_key",
+    "alias_unique", "recommendation_run_key",
+})
 
 
 def get_driver() -> Any | None:
@@ -86,8 +93,23 @@ def ping() -> bool:
         return False
 
 
+def verify_schema() -> bool:
+    """Return whether every required uniqueness constraint is present."""
+    driver = get_driver()
+    if driver is None:
+        return False
+    try:
+        with driver.session() as session:
+            rows = list(session.run("SHOW CONSTRAINTS"))
+        names = {str(row.get("name")) for row in rows}
+        return REQUIRED_CONSTRAINT_NAMES.issubset(names)
+    except Exception:                          # pragma: no cover - driver errors
+        logger.exception("neo4j_schema_verification_failed")
+        return False
+
+
 def ensure_schema() -> bool:
-    """Apply constraints/indexes idempotently. Returns False if unavailable."""
+    """Apply constraints/indexes idempotently, then verify the result."""
     driver = get_driver()
     if driver is None:
         return False
@@ -95,7 +117,7 @@ def ensure_schema() -> bool:
         with driver.session() as session:
             for statement in CONSTRAINTS + INDEXES:
                 session.run(statement).consume()
-        return True
+        return verify_schema()
     except Exception:                          # pragma: no cover - defensive
         logger.exception("neo4j_schema_failed")
         return False

@@ -80,28 +80,53 @@ def ensure_user_node(user_id: str, role: str) -> None:
 
 def create_exposure(user_id: str, snapshot_id: str, batch_index: int,
                     title_ids: list[str], surface: str = "recommendations") -> str:
-    """Persist the rendered batch before it is returned to the client."""
+    """Persist the rendered batch before it is returned to the client.
+
+    The user/exposure edge is explicit: the old query matched a user and then
+    discarded it, so exposures could not be re-keyed or purged with their
+    owner.  Each item write is checked; an empty result must never be mistaken
+    for a successful exposure.
+    """
     exposure_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
-    query = """
-        MATCH (u:User {id: $user_id})
-        CREATE (x:Exposure {
-            id: $exposure_id, snapshot_id: $snapshot_id, batch_index: $batch_index,
-            rendered_at_utc: $now, surface: $surface
-        })
-        WITH u, x
-        UNWIND range(0, size($title_ids) - 1) AS idx
-        MATCH (t:Title {id: $title_ids[idx]})
-        CREATE (x)-[:CONTAINS {position: idx}]->(t)
-        RETURN x.id AS id
-    """
     try:
         with _driver_session() as session:
-            session.run(
-                query, user_id=str(user_id), exposure_id=exposure_id,
-                snapshot_id=snapshot_id, batch_index=batch_index, now=now,
-                surface=surface, title_ids=title_ids,
-            ).consume()
+            with session.begin_transaction() as tx:
+                result = tx.run(
+                    """
+                    MATCH (u:User {id: $user_id})
+                    CREATE (x:Exposure {
+                        id: $exposure_id, snapshot_id: $snapshot_id,
+                        batch_index: $batch_index, rendered_at_utc: $now,
+                        surface: $surface
+                    })
+                    CREATE (u)-[:EXPOSED]->(x)
+                    RETURN x.id AS id
+                    """,
+                    user_id=str(user_id), exposure_id=exposure_id,
+                    snapshot_id=snapshot_id, batch_index=batch_index, now=now,
+                    surface=surface,
+                ).single()
+                if result is None:
+                    raise GraphUnavailable("exposure could not be created")
+                for position, title_id in enumerate(title_ids):
+                    item = tx.run(
+                        """
+                        MATCH (x:Exposure {id: $exposure_id})
+                        MATCH (t:Title {id: $title_id})
+                        CREATE (x)-[:CONTAINS {position: $position}]->(t)
+                        RETURN x.id AS id
+                        """,
+                        exposure_id=exposure_id, title_id=str(title_id),
+                        position=position,
+                    ).single()
+                    if item is None:
+                        raise GraphWriteError(
+                            "title_id", "این اثر در کاتالوگ نیست."
+                        )
+                tx.commit()
+    except GraphWriteError:
+        raise
     except Exception as exc:                     # pragma: no cover
         logger.exception("exposure_write_failed")
         raise GraphUnavailable(str(exc)) from exc
@@ -119,14 +144,24 @@ def write_events(user_id: str, events: list[EventPayload]) -> None:
     try:
         with _driver_session() as session:
             with session.begin_transaction() as tx:
+                user = tx.run(
+                    "MATCH (u:User {id: $user_id}) RETURN u.id AS id",
+                    user_id=str(user_id),
+                ).single()
+                if user is None:
+                    raise GraphUnavailable("user node is missing")
                 for event in events:
                     if event.event_type in ("SHOWN", "SKIPPED") and not event.exposure_id:
                         raise GraphWriteError(
                             "exposure_id", "این رویداد به نمایش انتخاب‌شده مربوط نیست."
                         )
-                    if event.event_type == "SKIPPED":
-                        _validate_skip_tx(tx, event)
-                    tx.run(
+                    if event.event_type == "SHOWN" and event.list_position is None:
+                        raise GraphWriteError(
+                            "list_position", "جای کارت در فهرست لازم است."
+                        )
+                    if event.exposure_id:
+                        _validate_exposure_tx(tx, event, user_id=str(user_id))
+                    result = tx.run(
                         """
                         MATCH (u:User {id: $user_id})
                         MATCH (t:Title {id: $title_id})
@@ -148,6 +183,7 @@ def write_events(user_id: str, events: list[EventPayload]) -> None:
                         FOREACH (_ IN CASE WHEN x IS NULL THEN [] ELSE [1] END |
                             MERGE (e)-[:REFERENCES]->(x)
                         )
+                        RETURN e.id AS id
                         """,
                         user_id=str(user_id),
                         event_id=str(uuid.uuid4()),
@@ -161,7 +197,11 @@ def write_events(user_id: str, events: list[EventPayload]) -> None:
                         session_id=event.session_id,
                         surface=event.surface,
                         exposure_id=event.exposure_id,
-                    ).consume()
+                    ).single()
+                    if result is None:
+                        raise GraphWriteError(
+                            "title_id", "این اثر در کاتالوگ نیست."
+                        )
                 tx.commit()
     except GraphWriteError:
         raise
@@ -170,17 +210,19 @@ def write_events(user_id: str, events: list[EventPayload]) -> None:
         raise GraphUnavailable(str(exc)) from exc
 
 
-def _validate_skip_tx(tx, event: EventPayload) -> None:
+def _validate_exposure_tx(tx, event: EventPayload, *, user_id: str) -> None:
+    """Validate exposure ownership, title membership and (when given) position."""
     if not event.exposure_id:
         raise GraphWriteError(
             "exposure_id", "این رویداد به نمایش انتخاب‌شده مربوط نیست."
         )
     record = tx.run(
         """
-        MATCH (x:Exposure {id: $exposure_id})-[c:CONTAINS]->(t:Title {id: $title_id})
+        MATCH (u:User {id: $user_id})-[:EXPOSED]->(x:Exposure {id: $exposure_id})
+        MATCH (x)-[c:CONTAINS]->(t:Title {id: $title_id})
         RETURN c.position AS position
         """,
-        exposure_id=event.exposure_id, title_id=event.title_id,
+        user_id=str(user_id), exposure_id=event.exposure_id, title_id=event.title_id,
     ).single()
     if record is None:
         raise GraphWriteError(
@@ -253,19 +295,230 @@ def engagement_title_ids(user_id: str) -> set[str]:
     Used by the snapshot builder for exclusion: a title the user has already
     engaged with is never recommended again (§16.10).
     """
-    query = """
-        MATCH (u:User {id: $user_id})
-        OPTIONAL MATCH (u)-[:SUBMITTED]->(r:Rating)-[:FOR]->(rt:Title)
-        OPTIONAL MATCH (u)-[:PERFORMED]->(e:InteractionEvent)-[:ABOUT]->(et:Title)
+    # Keep the two optional patterns in separate queries.  A single OPTIONAL
+    # MATCH followed by `WHERE e.event_type IN ...` removes the whole row when
+    # the user has ratings but no behavioural events, incorrectly returning an
+    # empty exclusion set.
+    rated_query = """
+        MATCH (u:User {id: $user_id})-[:SUBMITTED]->(:Rating)-[:FOR]->(t:Title)
+        RETURN collect(DISTINCT t.id) AS ids
+    """
+    engaged_query = """
+        MATCH (u:User {id: $user_id})-[:PERFORMED]->(e:InteractionEvent)-[:ABOUT]->(t:Title)
         WHERE e.event_type IN
               ['WATCH_STARTED', 'COMPLETED', 'SAVED', 'LIKED', 'DISLIKED']
-        RETURN collect(DISTINCT rt.id) AS rated, collect(DISTINCT et.id) AS engaged
+        RETURN collect(DISTINCT t.id) AS ids
     """
     try:
         with _driver_session() as session:
-            record = session.run(query, user_id=str(user_id)).single()
+            rated = session.run(rated_query, user_id=str(user_id)).single()
+            engaged = session.run(engaged_query, user_id=str(user_id)).single()
     except Exception as exc:                     # pragma: no cover
+        raise GraphUnavailable(str(exc)) from exc
+    ids = (rated["ids"] if rated else []) + (engaged["ids"] if engaged else [])
+    return {item for item in ids if item}
+
+
+def has_interaction_history(user_id: str) -> bool:
+    """Whether this account has any ratings, events, or rendered exposures."""
+    try:
+        with _driver_session() as session:
+            record = session.run(
+                """
+                MATCH (u:User {id: $user_id})
+                OPTIONAL MATCH (u)-[:PERFORMED]->(e:InteractionEvent)
+                WITH u, collect(DISTINCT e.id) AS event_ids
+                OPTIONAL MATCH (u)-[:SUBMITTED]->(r:Rating)
+                OPTIONAL MATCH (u)-[:EXPOSED]->(x:Exposure)
+                RETURN size(event_ids) > 0 OR count(DISTINCT r) > 0
+                       OR count(DISTINCT x) > 0 AS has_history
+                """,
+                user_id=str(user_id),
+            ).single()
+    except Exception as exc:
+        raise GraphUnavailable(str(exc)) from exc
+    return bool(record and record["has_history"])
+
+
+def save_recommendation_run(
+    snapshot_id: str, user_key: str, model_version: str,
+    items: list[dict], created_at_utc: str | None = None,
+) -> None:
+    """Persist one ranked snapshot as ``RecommendationRun``/``RANKED`` rows."""
+    created_at_utc = created_at_utc or datetime.now(timezone.utc).isoformat()
+    try:
+        with _driver_session() as session:
+            with session.begin_transaction() as tx:
+                tx.run(
+                    """
+                    MERGE (r:RecommendationRun {
+                        snapshot_id: $snapshot_id, user_key: $user_key
+                    })
+                    SET r.model_version = $model_version,
+                        r.created_at_utc = $created_at_utc
+                    """,
+                    snapshot_id=snapshot_id, user_key=str(user_key),
+                    model_version=model_version, created_at_utc=created_at_utc,
+                ).consume()
+                # Re-saving the same snapshot is an update, not a duplicate
+                # set of ranked edges.
+                tx.run(
+                    """
+                    MATCH (r:RecommendationRun {
+                        snapshot_id: $snapshot_id, user_key: $user_key
+                    })-[old:RANKED]->(:Title)
+                    DELETE old
+                    """,
+                    snapshot_id=snapshot_id, user_key=str(user_key),
+                ).consume()
+                for item in items:
+                    result = tx.run(
+                        """
+                        MATCH (r:RecommendationRun {
+                            snapshot_id: $snapshot_id, user_key: $user_key
+                        })
+                        MATCH (t:Title {id: $title_id})
+                        CREATE (r)-[:RANKED {
+                            position: $position, p: $p,
+                            stage1_rank: $stage1_rank,
+                            reason_codes: $reason_codes
+                        }]->(t)
+                        RETURN r.snapshot_id AS snapshot_id
+                        """,
+                        snapshot_id=snapshot_id, user_key=str(user_key),
+                        title_id=str(item["title_id"]), position=int(item["position"]),
+                        p=float(item.get("p", item.get("score", 0.0))),
+                        stage1_rank=item.get("stage1_rank"),
+                        reason_codes=list(item.get("reason_codes") or []),
+                    ).single()
+                    if result is None:
+                        raise GraphUnavailable("ranked title is missing from the catalogue")
+                tx.commit()
+    except Exception as exc:
+        logger.exception("recommendation_run_write_failed")
+        raise GraphUnavailable(str(exc)) from exc
+
+
+def load_recommendation_run(snapshot_id: str, user_key: str) -> dict | None:
+    """Load a persisted run for cursor recovery after a cache miss."""
+    try:
+        with _driver_session() as session:
+            record = session.run(
+                """
+                MATCH (r:RecommendationRun {
+                    snapshot_id: $snapshot_id, user_key: $user_key
+                })
+                OPTIONAL MATCH (r)-[edge:RANKED]->(t:Title)
+                RETURN r.model_version AS model_version,
+                       r.created_at_utc AS created_at_utc,
+                       collect({
+                           title_id: t.id, position: edge.position, p: edge.p,
+                           stage1_rank: edge.stage1_rank,
+                           reason_codes: edge.reason_codes
+                       }) AS items
+                """,
+                snapshot_id=snapshot_id, user_key=str(user_key),
+            ).single()
+    except Exception as exc:
+        raise GraphUnavailable(str(exc)) from exc
+    if record is None:
+        return None
+    return {
+        "model_version": record["model_version"],
+        "created_at_utc": record["created_at_utc"],
+        "items": [item for item in (record["items"] or []) if item.get("title_id")],
+    }
+
+
+def recent_shown_title_ids(user_id: str) -> set[str]:
+    """Titles rendered in the three most recent distinct snapshots.
+
+    Several exposure batches can belong to one immutable snapshot.  Grouping
+    before ``LIMIT`` is essential: limiting exposures first would incorrectly
+    turn the three-snapshot exclusion window into a three-batch window.
+    """
+    try:
+        with _driver_session() as session:
+            record = session.run(
+                """
+                MATCH (u:User {id: $user_id})-[:EXPOSED]->(x:Exposure)
+                WITH u, x.snapshot_id AS snapshot_id, max(x.rendered_at_utc) AS last_rendered
+                ORDER BY last_rendered DESC
+                LIMIT 3
+                WITH u, collect(snapshot_id) AS snapshot_ids
+                MATCH (u)-[:EXPOSED]->(x:Exposure)-[:CONTAINS]->(t:Title)
+                WHERE x.snapshot_id IN snapshot_ids
+                RETURN collect(DISTINCT t.id) AS ids
+                """,
+                user_id=str(user_id),
+            ).single()
+    except Exception as exc:
         raise GraphUnavailable(str(exc)) from exc
     if record is None:
         return set()
-    return {item for item in (record["rated"] or []) + (record["engaged"] or []) if item}
+    return set(record["ids"] or [])
+
+
+def anonymize_user(user_id: str, new_key: str, retain: bool = True) -> None:
+    """Re-key or purge a user and all dependent graph history atomically.
+
+    Re-keying the node itself (rather than creating an unrelated placeholder)
+    preserves every existing edge.  The new key is supplied by the account
+    deletion routine as a fresh random value; it is never derived here from
+    the old UUID or an email address.
+    """
+    old = str(user_id)
+    new = str(new_key)
+    if old == new:
+        raise ValueError("anonymised key must differ from the account id")
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        with _driver_session() as session:
+            with session.begin_transaction() as tx:
+                if retain:
+                    tx.run(
+                        """
+                        MERGE (u:User {id: $old})
+                        SET u.id = $new, u.is_deleted = true,
+                            u.created_at_utc = coalesce(u.created_at_utc, $now)
+                        REMOVE u.role, u.email, u.display_name, u.age_years
+                        """,
+                        old=old, new=new, now=now,
+                    ).consume()
+                    # Exposures created by older versions may have carried a
+                    # denormalised user_id instead of the EXPOSED edge.
+                    tx.run(
+                        "MATCH (x:Exposure {user_id: $old}) SET x.user_id = $new",
+                        old=old, new=new,
+                    ).consume()
+                    # RecommendationRun is keyed by user_key rather than by a
+                    # relationship.  Re-key it in the same transaction so a
+                    # deleted account's snapshots cannot retain the old UUID.
+                    tx.run(
+                        "MATCH (r:RecommendationRun {user_key: $old}) "
+                        "SET r.user_key = $new",
+                        old=old, new=new,
+                    ).consume()
+                else:
+                    for query in (
+                        """
+                        MATCH (u:User {id: $old})-[:PERFORMED]->(e:InteractionEvent)
+                        DETACH DELETE e
+                        """,
+                        """
+                        MATCH (u:User {id: $old})-[:SUBMITTED]->(r:Rating)
+                        DETACH DELETE r
+                        """,
+                        """
+                        MATCH (u:User {id: $old})-[:EXPOSED]->(x:Exposure)
+                        DETACH DELETE x
+                        """,
+                        "MATCH (x:Exposure {user_id: $old}) DETACH DELETE x",
+                        "MATCH (r:RecommendationRun {user_key: $old}) DETACH DELETE r",
+                        "MATCH (u:User {id: $old}) DETACH DELETE u",
+                    ):
+                        tx.run(query, old=old).consume()
+                tx.commit()
+    except Exception as exc:
+        logger.exception("account_graph_anonymisation_failed")
+        raise GraphUnavailable(str(exc)) from exc

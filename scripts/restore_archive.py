@@ -9,14 +9,15 @@ Order of operations, all of which matter:
 1. **Validate first, change nothing.** Every entry in `manifest.json` is
    checked for presence, size and SHA-256, `format_version` must be supported,
    and the counts must agree with the files. One mismatch rejects the whole
-   archive; there is no partial restore.
+   archive; validation failure causes no partial import. The later graph
+   restore is not implemented, so a successful SQL/photo swap is not a
+   complete C-388 restore.
 2. Raise the maintenance flag, copy the current SQLite aside as
    `<name>.pre-restore.sqlite3`, replace it, and merge the photo directory.
-3. Leave the flag **raised**. The Neo4j dump needs the child stopped and
-   `neo4j-admin database load --overwrite-destination` run against it, which
-   the supervisor does on the next start with `BBCHI_RESTORE_DUMP` set; the
-   operator clears the flag only after `/health/ready` reports `db` and
-   `graph` healthy and the manifest counts match a recount.
+3. Leave the flag **raised**. This restore path does **not** load the Neo4j
+   dump or verify post-load graph counts; graph restore and service recovery
+   remain unimplemented/unvalidated. Do not restart expecting the supervisor
+   to perform that load, and do not clear the flag as a complete restore.
 
 Restoring an account deleted since the backup needs both the global
 `--allow-deleted-accounts` switch and a per-account administrator
@@ -31,13 +32,13 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "apps" / "api"))
+sys.path.insert(0, str(REPO_ROOT))
 
 
 def _bootstrap():
     import os
 
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "apps.api.config.settings")
     import django
 
     django.setup()
@@ -81,10 +82,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {name}: {count}")
         print(f"graph dump present: {summary.get('graph_dump_present')}")
         print(
-            "\nThe maintenance flag is still raised on purpose.\n"
-            "1. restart the container so the supervisor loads the graph dump\n"
-            "2. wait for /health/ready to report ready\n"
-            "3. clear the flag: python apps/api/manage.py maintenance off"
+            "\nSQLite and photos were swapped, but the graph was NOT loaded.\n"
+            "The maintenance flag remains raised. Graph dump/load and "
+            "post-load counts are still unimplemented; do not treat this as "
+            "a complete restore or clear maintenance as ready."
         )
     return 0
 

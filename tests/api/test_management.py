@@ -235,7 +235,7 @@ def test_restore_of_a_missing_archive_changes_nothing(as_role, user_factory):
     api = as_role(user_factory(role="admin"))
     response = api.post(
         "/api/management/archive/20260101T000000Z-abcdef/restore/",
-        {"confirm": True},
+        {"confirm": "بازیابی"},
     )
     assert response.status_code == 400
     assert ArchiveAudit.objects.get().result == ArchiveAudit.Result.REJECTED

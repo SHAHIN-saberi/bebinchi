@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+import uuid
 from pathlib import Path
 
 import pytest
@@ -69,15 +70,17 @@ def test_external_ids_are_preserved_for_the_training_crosswalk(importer) -> None
     assert record["tmdb_ids"] == ["456"]
 
 
-def test_animation_wins_over_its_parent_film(importer) -> None:
-    """`film|animated film` is one work; the specific type must win."""
+def test_multiple_native_media_types_go_to_review(importer) -> None:
+    """C-468 forbids precedence: ``film|animated film`` is ambiguous source data."""
+    review = importer.Review()
     record = importer.build_record(
         {**{f: "" for f in FIELDS}, "qid": "Q2", "title_en": "Toon",
          "media_types": "film|animated film"},
-        {}, importer.Review(),
+        {}, review,
     )
-    assert record["content_type"] == "animation"
-    assert record["animation_subtype"] == "feature"
+    assert record is None
+    assert review.media["film|animated_film"] == 1
+    assert review.media_details[0]["reason"] == "multiple native media types"
 
 
 def test_unknown_media_type_is_skipped_not_guessed(importer) -> None:
@@ -183,14 +186,50 @@ def test_age_band_is_never_inferred(importer) -> None:
     assert record["age_band"] is None
 
 
-def test_voice_actors_join_cast(importer) -> None:
+def test_canonical_ids_are_deterministic_uuid5_and_qids_are_aliases(importer) -> None:
+    expected = str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:wikidata:Q42"))
+    first = importer.qids_to_ids(["Q42"], {"Q42": "A display label"}, {})
+    second = importer.qids_to_ids(["Q42"], {"Q42": "A renamed label"}, {})
+    assert first == [expected]
+    assert second == first
+    assert uuid.UUID(first[0]).version == 5
+    assert first[0] != "Q42"
+
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q42", "title_en": "A Film",
+         "media_types": "film"},
+        {}, importer.Review(),
+    )
+    assert record["id"] == expected
+    assert record["source_id"] == "Q42"
+    assert record["aliases"] == [{
+        "source": "wikidata", "source_id": "Q42", "match_method": "exact_id",
+    }]
+
+
+def test_legacy_random_id_map_is_migrated_to_uuid5(importer) -> None:
+    legacy = str(uuid.uuid4())
+    id_map = {"Q42": legacy}
+    assert importer.qids_to_ids(["Q42"], {}, id_map) == [
+        str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:wikidata:Q42"))
+    ]
+    assert id_map["Q42"] != legacy
+    assert uuid.UUID(id_map["Q42"]).version == 5
+
+
+def test_voice_actors_have_canonical_ids_and_distinct_roles(importer) -> None:
     record = importer.build_record(
         {**{f: "" for f in FIELDS}, "qid": "Q8", "title_en": "z",
          "media_types": "anime_film", "cast_member_qids": "Q10",
          "voice_actor_qids": "Q11|Q12"},
         {}, importer.Review(),
     )
-    assert record["cast"] == ["Q10", "Q11", "Q12"]
+    assert len(record["cast"]) == 3
+    assert all(importer._is_uuid(value) for value in record["cast"])
+    assert record["cast_member_qids"] == ["Q10"]
+    assert record["voice_actor_qids"] == ["Q11", "Q12"]
+    assert record["actor_ids"] == record["cast"][:1]
+    assert record["voice_actor_ids"] == record["cast"][1:]
 
 
 def test_release_year_rejects_impossible_values(importer) -> None:
@@ -211,7 +250,21 @@ def test_end_to_end_writes_sorted_json_and_review(tmp_path: Path, importer) -> N
                           "--review-dir", str(review)]) == 0
 
     records = json.loads(out.read_text(encoding="utf-8"))
-    assert [r["id"] for r in records] == ["Q10", "Q20"]     # sorted, Q30 dropped
+    assert [r["source_id"] for r in records] == ["Q10", "Q20"]  # Q30 dropped
+    assert all(importer._is_uuid(record["id"]) for record in records)
+    assert all(uuid.UUID(record["id"]).version == 5 for record in records)
+    assert all(record["id"] == importer.canonical_id(record["source_id"])
+               for record in records)
+    assert all(record["aliases"][0]["source_id"] == record["source_id"]
+               for record in records)
+    id_map = json.loads((tmp_path / "id_map.json").read_text(encoding="utf-8"))
+    assert all(uuid.UUID(value).version == 5 for value in id_map.values())
+    # A rerun reuses the persisted canonical IDs instead of reallocating them.
+    first_ids = {record["source_id"]: record["id"] for record in records}
+    assert importer.main(["--seed", str(seed), "--out", str(out),
+                          "--review-dir", str(review)]) == 0
+    second = json.loads(out.read_text(encoding="utf-8"))
+    assert {record["source_id"]: record["id"] for record in second} == first_ids
     rows = list(csv.DictReader((review / "catalogue_unmapped.csv").open(encoding="utf-8")))
     assert {row["value"] for row in rows} == {"nope", "podcast"}
 

@@ -8,8 +8,9 @@ not do: it exists so a reader can run the four training steps end-to-end
 before they have a seed, and so a test can assert the pipeline works without
 network access.
 
-**It is not a catalogue.** 12 invented works, no real QIDs, no ratings. It is
-written to `/tmp` by default and must never be shipped as data.
+**It is not a catalogue.** 12 invented works, no real QIDs, no ratings. Source
+QIDs are retained only as aliases; canonical IDs use the C-512 UUIDv5 rule.
+It is written to `/tmp` by default and must never be shipped as data.
 """
 
 from __future__ import annotations
@@ -18,6 +19,13 @@ import argparse
 import json
 import sys
 from pathlib import Path
+
+try:
+    # Direct execution puts `scripts/` on sys.path.
+    from import_catalogue import canonical_id
+except ModuleNotFoundError:
+    # Package/import-based callers use the repository root instead.
+    from scripts.import_catalogue import canonical_id
 
 SAMPLE = [
     # id, title, type, subtype, year, runtime, genres, moods, age, langs, countries, director, cast
@@ -64,8 +72,15 @@ def main(argv: list[str] | None = None) -> int:
     records = []
     for (qid, title, ctype, subtype, year, runtime, genres, moods,
          band, lang, country, director, cast) in SAMPLE:
+        director_id = canonical_id(director)
+        actor_ids = [canonical_id(person) for person in cast]
+        person_qids = [director, *cast]
         records.append({
-            "id": qid,
+            "id": canonical_id(qid),
+            "source_id": qid,
+            "aliases": [{
+                "source": "wikidata", "source_id": qid, "match_method": "exact_id",
+            }],
             "title_en": title,
             "title_original": title,
             "title_fa": title if any("\u0600" <= ch <= "\u06ff" for ch in title) else None,
@@ -80,8 +95,19 @@ def main(argv: list[str] | None = None) -> int:
             "age_band": band,
             "languages": [lang],
             "countries": [country],
-            "directors": [director],
-            "cast": cast,
+            "directors": [director_id],
+            "cast": actor_ids,
+            "director_ids": [director_id],
+            "actor_ids": actor_ids,
+            "voice_actor_ids": [],
+            "person_aliases": [{
+                "id": canonical_id(person),
+                "source": "wikidata",
+                "source_id": person,
+                "name_en": None,
+                "name_fa": None,
+                "match_method": "exact_id",
+            } for person in person_qids],
             "series_id": None,
         })
 
@@ -90,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     with (args.out / "interactions.csv").open("w", encoding="utf-8", newline="") as handle:
         handle.write("user_id,title_id,weight\n")
         for user, title, weight in INTERACTIONS:
-            handle.write(f"{user},{title},{weight}\n")
+            handle.write(f"{user},{canonical_id(title)},{weight}\n")
     with (args.out / "ages.csv").open("w", encoding="utf-8", newline="") as handle:
         handle.write("user_id,age\n")
         for user, age in AGES:
