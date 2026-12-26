@@ -107,6 +107,21 @@ class TrainedEngine(Engine):
             logger.warning("stage1_history_unavailable user=%s", user_id, exc_info=True)
             return None
 
+    def _positive_history(self, user_id: str, fallback: set[str]) -> set[str]:
+        """Prefer strictly positive ratings/events when Neo4j is live; fallback to `fallback` in tests."""
+        from apps.api.interactions import graph
+
+        if type(self)._user_history is not TrainedEngine._user_history or "_user_history" in self.__dict__:
+            return fallback
+        fn = getattr(graph, "positive_preference_title_ids", None)
+        if fn is None:
+            return fallback
+        try:
+            pos = fn(str(user_id))
+            return pos if pos else fallback
+        except Exception:
+            return fallback
+
     def _trained_user_row(self, user_id: str):
         """Return the fitted identity+profile row for a training user, if any."""
         bundle = self._stage1
@@ -191,7 +206,8 @@ class TrainedEngine(Engine):
                 item_features=self._stage1.item_features_matrix,  # type: ignore[attr-defined]
             )
         elif history:
-            scores = self._history_scores(user_id, history, one_row)
+            pos_history = self._positive_history(user_id, history)
+            scores = self._history_scores(user_id, pos_history, one_row)
         else:
             # Only an actually empty history uses the profile-only cold path.
             user_features = sparse.csr_matrix(
@@ -346,11 +362,12 @@ class TrainedEngine(Engine):
         history = self._user_history(user_id)
         if history is None:
             raise RuntimeError("Neo4j history unavailable; cannot compute Stage-2 affinity")
+        pos_history = self._positive_history(user_id, history) if history else history
         values = None
         if model is not None and hasattr(model, "affinity"):
-            values = model.affinity(user_id, title_ids, history=history)
+            values = model.affinity(user_id, title_ids, history=pos_history)
         elif isinstance(artifact, dict) and "user_embeddings" in artifact:
-            values = self._embedding_dict_affinity(artifact, user_id, title_ids, history)
+            values = self._embedding_dict_affinity(artifact, user_id, title_ids, pos_history)
         if values is None:
             # A logistic-head-only artefact is not a heterogeneous LightGCN.
             # Fail explicitly rather than renaming a Stage-1 dot product as

@@ -1,6 +1,7 @@
 import { AuthProvider, useAuth } from "../features/auth/AuthProvider";
 import { LoginPage, RegisterPage } from "../features/auth/LoginPage";
 import { CatalogPage } from "../features/catalog/CatalogPage";
+import { HomePage } from "../features/home/HomePage";
 import { RecommendationsPage } from "../features/recommendations/RecommendationsPage";
 import { ProfilePage } from "../features/profile/ProfilePage";
 import { ManagementPage } from "../features/management/ManagementPage";
@@ -73,7 +74,8 @@ function Shell(): React.ReactElement {
         {route.name === "landing" ? <LandingRedirect navigate={navigate} /> : null}
         {route.name === "login" ? <LoginPage /> : null}
         {route.name === "register" ? <RegisterPage /> : null}
-        {route.name === "home" || route.name === "catalog" ? <CatalogPage /> : null}
+        {route.name === "home" ? <HomePage navigate={navigate} /> : null}
+        {route.name === "catalog" ? <CatalogPage /> : null}
         {route.name === "recommendations" ? <RecommendationsPage /> : null}
         {route.name === "profile" ? <ProfilePage /> : null}
         {route.name === "management" ? <ManagementPage /> : null}

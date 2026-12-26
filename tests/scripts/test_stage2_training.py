@@ -79,3 +79,22 @@ def test_dataset_uses_graph_affinity_and_top_pool_negatives():
     assert metadata["affinity_source"] == "heterogeneous_lightgcn"
     assert metadata["negative_counts"] == [4, 4]
     assert set(labels) == {0, 1}
+
+
+def test_graph_edges_include_presence_only_genres_and_moods():
+    catalogue = [
+        {
+            "id": "t1",
+            "genres": [{"key": "drama", "intensity": None}],
+            "moods": [{"key": "dark", "intensity": None}],
+            "age_band": "12+",
+        }
+    ]
+    edges = train_stage2.graph_edges(
+        {"catalogue": ["t1"], "stage1": {"item_features": {}}},
+        [("u1", "t1", 1.0)],
+        catalogue,
+    )
+    assert ("t1", "HAS_GENRE", "drama", 1.0) in edges
+    assert ("t1", "HAS_MOOD", "dark", 1.0) in edges
+    assert ("t1", "HAS_AGE", "12+", 1.0) in edges

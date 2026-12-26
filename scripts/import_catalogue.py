@@ -479,8 +479,8 @@ def build_record(
             "id": person(qid),
             "source": "wikidata",
             "source_id": qid,
-            "name_en": labels.get(qid),
-            "name_fa": persian_labels.get(qid),
+            "name_en": labels.get(qid) or None,
+            "name_fa": persian_labels.get(qid) or None,
             "match_method": "exact_id",
         })
 

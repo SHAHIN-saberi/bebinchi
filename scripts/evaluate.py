@@ -449,24 +449,25 @@ class LightFMModel:
                              user_alpha=1e-6, item_alpha=1e-6, random_state=seed)
         self.model.fit(matrix, user_features=user_matrix, item_features=item_matrix,
                        epochs=epochs, num_threads=1, verbose=False)
-        self.users = users
+        self.users = set(users)
+        self._user_index = {user: index for index, user in enumerate(users)}
         self.user_matrix = user_matrix
         self.item_matrix = item_matrix
         self.content_only = content_only
+        self._item_biases, self._item_vectors = self.model.get_item_representations(
+            features=self.item_matrix
+        )
 
     def scores(self, user_id: str) -> dict[str, float]:
         import numpy as np
 
-        if user_id not in self.users:
+        row = self._user_index.get(user_id)
+        if row is None:
             raise KeyError(user_id)
-        row = self.users.index(user_id)
         user_biases, user_vectors = self.model.get_user_representations(
             features=self.user_matrix[[row]]
         )
-        item_biases, item_vectors = self.model.get_item_representations(
-            features=self.item_matrix
-        )
-        values = item_vectors @ user_vectors[0] + item_biases + user_biases[0]
+        values = self._item_vectors @ user_vectors[0] + self._item_biases + user_biases[0]
         return {title: float(values[index]) for index, title in enumerate(self.catalogue)}
 
     def rank(self, user_id: str, candidates: Sequence[str], history: set[str]) -> list[str]:
@@ -507,9 +508,8 @@ class CascadeModel:
                  available_titles: set[str] | None = None,
                  head_history_events: Sequence[Event] | None = None,
                  rank_available_titles: set[str] | None = None) -> None:
-        from sklearn.linear_model import LogisticRegression
         from apps.api.ml.mood_features import average_moods, title_moods
-        from apps.api.ml.stage2_rerank import _min_max, jaccard, mood_alignment
+        from apps.api.ml.stage2_rerank import MonotoneLogisticHead, _min_max, jaccard, mood_alignment
 
         self.stage1 = stage1
         self.graph = graph
@@ -525,13 +525,13 @@ class CascadeModel:
         self._title_moods = title_moods
 
         def taste_for(events: Sequence[Event]):
+            grouped: dict[str, list[Event]] = defaultdict(list)
+            for event in events:
+                if event.weight > 0:
+                    grouped[event.user_id].append(event)
             taste: dict[str, tuple[set[str], dict[str, int]]] = {}
-            for user_id in {event.user_id for event in events}:
-                positive = [event for event in events
-                            if event.user_id == user_id and event.weight > 0]
+            for user_id, positive in grouped.items():
                 genres: set[str] = set()
-                # Count each engaged title once, just as the training and
-                # live graph readers do, even if an event was exported twice.
                 positive_titles = list(dict.fromkeys(
                     event.title_id for event in positive
                 ))
@@ -569,10 +569,11 @@ class CascadeModel:
         by_user: dict[str, list[Event]] = defaultdict(list)
         for event in validation:
             by_user[event.user_id].append(event)
+        prior_by_user: dict[str, list[Event]] = defaultdict(list)
+        for event in head_history_events:
+            prior_by_user[event.user_id].append(event)
         for user_id, events in by_user.items():
-            prior_events = [
-                event for event in head_history_events if event.user_id == user_id
-            ]
+            prior_events = prior_by_user.get(user_id, [])
             prior_seen = {event.title_id for event in prior_events}
             validation_seen = {event.title_id for event in events}
             positives = list(dict.fromkeys(
@@ -619,7 +620,7 @@ class CascadeModel:
                 labels.append(1 if title in positives else 0)
         if not rows or len(set(labels)) < 2:
             raise RuntimeError("cascade head needs both classes in validation")
-        self.head = LogisticRegression(random_state=seed, max_iter=1000).fit(rows, labels)
+        self.head = MonotoneLogisticHead().fit(rows, labels)
 
     def rank(self, user_id: str, candidates: Sequence[str], history: set[str]) -> list[str]:
         import numpy as np
@@ -741,7 +742,7 @@ def _grid_validation_context(split: TemporalSplit, catalogue: list[dict]):
             title for title in validation_titles
             if title not in all_seen[user]
         ]
-        for user in sorted(training_users)
+        for user in sorted(relevant)
     }
     return catalogue_ids, relevant, candidates, _history(split.train)
 
@@ -1055,7 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
             title for title in catalogue_ids
             if title in test_titles and title not in all_seen[user]
         ]
-        for user in sorted(training_users)
+        for user in sorted(relevant)
     }
     results: dict[str, dict] = {}
     all_seed_results: dict[int, dict[str, dict]] = {}

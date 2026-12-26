@@ -60,6 +60,7 @@ class TitleRecord:
     release_year: int | None = None
     runtime_minutes: int | None = None
     synopsis_fa: str | None = None
+    synopsis_en: str | None = None
     season_count: int | None = None
     episode_count: int | None = None
     age_band: str | None = None
@@ -112,6 +113,7 @@ def record_from_node(row: dict) -> TitleRecord:
         release_year=row.get("release_year"),
         runtime_minutes=row.get("runtime_minutes"),
         synopsis_fa=row.get("synopsis_fa"),
+        synopsis_en=row.get("synopsis_en"),
         season_count=row.get("season_count"),
         episode_count=row.get("episode_count"),
         age_band=row.get("age_band"),

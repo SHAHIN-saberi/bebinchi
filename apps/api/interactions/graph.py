@@ -319,6 +319,41 @@ def engagement_title_ids(user_id: str) -> set[str]:
     return {item for item in ids if item}
 
 
+def positive_preference_title_ids(user_id: str) -> set[str]:
+    """Titles the user positively rated (>=6) or engaged with, minus disliked/skipped ones."""
+    pos_rated = """
+        MATCH (u:User {id: $user_id})-[:SUBMITTED]->(r:Rating)-[:FOR]->(t:Title)
+        WHERE r.value >= 6
+        RETURN collect(DISTINCT t.id) AS ids
+    """
+    neg_rated = """
+        MATCH (u:User {id: $user_id})-[:SUBMITTED]->(r:Rating)-[:FOR]->(t:Title)
+        WHERE r.value <= 4
+        RETURN collect(DISTINCT t.id) AS ids
+    """
+    pos_events = """
+        MATCH (u:User {id: $user_id})-[:PERFORMED]->(e:InteractionEvent)-[:ABOUT]->(t:Title)
+        WHERE e.event_type IN ['WATCH_STARTED', 'COMPLETED', 'SAVED', 'LIKED']
+        RETURN collect(DISTINCT t.id) AS ids
+    """
+    neg_events = """
+        MATCH (u:User {id: $user_id})-[:PERFORMED]->(e:InteractionEvent)-[:ABOUT]->(t:Title)
+        WHERE e.event_type IN ['DISLIKED', 'SKIPPED']
+        RETURN collect(DISTINCT t.id) AS ids
+    """
+    try:
+        with _driver_session() as session:
+            pr = session.run(pos_rated, user_id=str(user_id)).single()
+            nr = session.run(neg_rated, user_id=str(user_id)).single()
+            pe = session.run(pos_events, user_id=str(user_id)).single()
+            ne = session.run(neg_events, user_id=str(user_id)).single()
+    except Exception as exc:                     # pragma: no cover
+        raise GraphUnavailable(str(exc)) from exc
+    positive = set((pr["ids"] if pr else []) + (pe["ids"] if pe else []))
+    negative = set((nr["ids"] if nr else []) + (ne["ids"] if ne else []))
+    return {item for item in (positive - negative) if item}
+
+
 def has_interaction_history(user_id: str) -> bool:
     """Whether this account has any ratings, events, or rendered exposures."""
     try:
@@ -327,11 +362,13 @@ def has_interaction_history(user_id: str) -> bool:
                 """
                 MATCH (u:User {id: $user_id})
                 OPTIONAL MATCH (u)-[:PERFORMED]->(e:InteractionEvent)
-                WITH u, collect(DISTINCT e.id) AS event_ids
+                WITH u, count(DISTINCT e) AS event_count
                 OPTIONAL MATCH (u)-[:SUBMITTED]->(r:Rating)
+                WITH u, event_count, count(DISTINCT r) AS rating_count
                 OPTIONAL MATCH (u)-[:EXPOSED]->(x:Exposure)
-                RETURN size(event_ids) > 0 OR count(DISTINCT r) > 0
-                       OR count(DISTINCT x) > 0 AS has_history
+                WITH event_count, rating_count, count(DISTINCT x) AS exposure_count
+                RETURN event_count > 0 OR rating_count > 0
+                       OR exposure_count > 0 AS has_history
                 """,
                 user_id=str(user_id),
             ).single()

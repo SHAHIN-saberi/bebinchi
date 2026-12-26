@@ -115,6 +115,7 @@ def ensure_schema() -> bool:
         return False
     try:
         with driver.session() as session:
+            session.run("DROP CONSTRAINT run_key IF EXISTS").consume()
             for statement in CONSTRAINTS + INDEXES:
                 session.run(statement).consume()
         return verify_schema()

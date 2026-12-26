@@ -31,6 +31,7 @@ BASE_PROJECTION = """
     t.release_year AS release_year,
     t.runtime_minutes AS runtime_minutes,
     t.synopsis_fa AS synopsis_fa,
+    t.synopsis_en AS synopsis_en,
     t.season_count AS season_count,
     t.episode_count AS episode_count,
     t.age_band AS age_band,
@@ -176,7 +177,10 @@ def get_title(title_id: str) -> TitleRecord | None:
         OPTIONAL MATCH (t)-[c:DIRECTED|ACTED_IN|VOICE_ACTED_IN]->(p:Person)
         WITH t, genres, moods, advisories, collect(DISTINCT {{
             person_id: p.id,
-            name: coalesce(p.name_fa, p.name_en),
+            name: CASE
+                WHEN p.name_fa IS NOT NULL AND p.name_fa <> '' THEN p.name_fa
+                ELSE coalesce(p.name_en, '')
+            END,
             role: CASE type(c)
                     WHEN 'DIRECTED' THEN 'director'
                     WHEN 'ACTED_IN' THEN 'actor'
@@ -208,11 +212,11 @@ def get_title(title_id: str) -> TitleRecord | None:
 def similar_titles(title_id: str, limit: int = 6) -> list[TitleRecord]:
     """Precomputed `SIMILAR_TO` neighbours (C-492), best score first."""
     query = f"""
-        MATCH (t:Title {{id: $title_id}})-[s:SIMILAR_TO]-(other:Title)
-        WITH other, s.score AS score ORDER BY score DESC, other.id
+        MATCH (:Title {{id: $title_id}})-[s:SIMILAR_TO]-(t:Title)
+        WITH t, s.score AS score ORDER BY score DESC, t.id
         LIMIT $limit
-        OPTIONAL MATCH (other)-[hg:HAS_GENRE|HAS_SUBGENRE]->(g)
-        WITH other, collect(DISTINCT {{key: g.key, layer: hg.layer}}) AS genres
+        OPTIONAL MATCH (t)-[hg:HAS_GENRE|HAS_SUBGENRE]->(g)
+        WITH t, collect(DISTINCT {{key: g.key, layer: hg.layer}}) AS genres
         RETURN {BASE_PROJECTION}, genres
     """
     return [record_from_node(row) for row in _run(query, title_id=title_id, limit=limit)]

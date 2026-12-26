@@ -6,8 +6,11 @@
   --color-ink: #172d2a;
   --color-ink-muted: #596964;
   --color-link: #155f55;
+  --color-accent: #155f55;
+  --color-accent-soft: #e2f1ed;
   --color-surface: #fffdf8;
   --color-surface-alt: #f3efe5;
+  --color-surface-subtle: #f3efe5;
   --color-border: #ded6c7;
   --color-badge-fill: #f3f4f6;
   --color-badge-outline: #a16207;

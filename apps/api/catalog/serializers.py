@@ -35,6 +35,29 @@ class GenreField(serializers.Field):
         ]
 
 
+from pathlib import Path
+
+from django.conf import settings
+
+_REPO_POSTER_DIR = Path(__file__).resolve().parents[3] / "data" / "posters"
+_POSTER_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def poster_file_for(title_id: str) -> Path | None:
+    """Return local cached poster path if present on disk, else None (§16.10)."""
+    candidates: list[Path] = []
+    data_root = getattr(settings, "DATA_ROOT", None)
+    if data_root:
+        candidates.append(Path(data_root) / "posters")
+    candidates.append(_REPO_POSTER_DIR)
+    for folder in candidates:
+        for ext in _POSTER_EXTENSIONS:
+            path = folder / f"{title_id}{ext}"
+            if path.is_file() and path.stat().st_size > 0:
+                return path
+    return None
+
+
 class TitleListSerializer(serializers.Serializer):
     id = serializers.CharField()
     title_fa = serializers.CharField(allow_null=True)
@@ -54,9 +77,9 @@ class TitleListSerializer(serializers.Serializer):
     def get_age_rating_is_fallback(self, obj: TitleRecord) -> bool:
         return obj.age_band is None or obj.age_is_fallback
 
-    def get_poster_url(self, obj: TitleRecord) -> None:
-        # V1 has no approved poster source; a remote placeholder would leak a
-        # third-party request from every card (§16.10).
+    def get_poster_url(self, obj: TitleRecord) -> str | None:
+        if poster_file_for(obj.id) is not None:
+            return f"/api/titles/{obj.id}/poster/"
         return None
 
 
@@ -87,6 +110,7 @@ class AdvisoryField(serializers.Field):
 
 class TitleDetailSerializer(TitleListSerializer):
     synopsis_fa = serializers.CharField(allow_null=True)
+    synopsis_en = serializers.CharField(allow_null=True)
     runtime_minutes = serializers.IntegerField(allow_null=True)
     directors = serializers.SerializerMethodField()
     cast = serializers.SerializerMethodField()
@@ -138,6 +162,10 @@ def detail_context(record: TitleRecord, similar: list[TitleRecord]) -> dict:
                 "title_original": item.title_original,
                 "release_year": item.release_year,
                 "age_band": item.effective_age_band,
+                "poster_url": (
+                    f"/api/titles/{item.id}/poster/"
+                    if poster_file_for(item.id) is not None else None
+                ),
             }
             for item in similar
         ]

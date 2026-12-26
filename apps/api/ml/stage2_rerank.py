@@ -82,3 +82,58 @@ def rerank_candidates(head, user_id: str, candidates: list[Candidate],
         candidates,
         key=lambda c: (-(c.probability or 0.0), c.rank, c.title_id),
     )
+
+
+class MonotoneLogisticHead:
+    """Five-parameter logistic head constrained to non-negative feature weights.
+
+    All four Stage-2 inputs (``gcn_affinity``, ``stage1_norm``,
+    ``genre_overlap``, ``mood_alignment``) represent positive preference
+    signals.  Constraining ``w >= 0`` keeps hard Top-200 negative sampling
+    from inverting the Stage-1/LightGCN rankings while learning optimal blend
+    weights and intercept.
+    """
+
+    def __init__(self, l2: float = 1e-2, min_signal_weight: float = 0.05) -> None:
+        self.l2 = l2
+        self.min_signal_weight = min_signal_weight
+        self.coef_ = None
+        self.intercept_ = None
+
+    def fit(self, X, y):
+        import numpy as np
+        from scipy.optimize import minimize
+
+        X_arr = np.asarray(X, dtype=np.float64)
+        y_arr = np.asarray(y, dtype=np.float64)
+        n_features = X_arr.shape[1]
+        init = np.zeros(n_features + 1, dtype=np.float64)
+        init[:2] = 1.0
+
+        def loss_and_grad(params: np.ndarray):
+            w = params[:n_features]
+            b = params[n_features]
+            logits = np.clip(X_arr @ w + b, -40.0, 40.0)
+            probs = 1.0 / (1.0 + np.exp(-logits))
+            eps = 1e-12
+            loss = -np.mean(y_arr * np.log(probs + eps) + (1.0 - y_arr) * np.log(1.0 - probs + eps))
+            loss += 0.5 * self.l2 * float(np.sum(w * w))
+            diff = (probs - y_arr) / len(y_arr)
+            grad_w = X_arr.T @ diff + self.l2 * w
+            grad_b = float(np.sum(diff))
+            return float(loss), np.concatenate([grad_w, [grad_b]])
+
+        bounds = [(self.min_signal_weight, 15.0) if i < 2 else (0.0, 15.0) for i in range(n_features)]
+        bounds.append((-15.0, 15.0))
+        res = minimize(loss_and_grad, init, jac=True, method="L-BFGS-B", bounds=bounds)
+        self.coef_ = res.x[:n_features].reshape(1, n_features)
+        self.intercept_ = np.array([res.x[n_features]], dtype=np.float64)
+        return self
+
+    def predict_proba(self, X):
+        import numpy as np
+
+        X_arr = np.asarray(X, dtype=np.float64)
+        logits = np.clip(X_arr @ self.coef_[0] + self.intercept_[0], -40.0, 40.0)
+        p1 = 1.0 / (1.0 + np.exp(-logits))
+        return np.column_stack([1.0 - p1, p1])

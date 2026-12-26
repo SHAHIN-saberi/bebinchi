@@ -65,8 +65,9 @@ export function useRoute(): { route: Route; navigate: (path: string) => void } {
   }, []);
 
   const navigate = useCallback((path: string) => {
+    const [pathname] = path.split("?");
     window.history.pushState({}, "", path);
-    setRoute(parseRoute(path));
+    setRoute(parseRoute(pathname ?? path));
     window.scrollTo({ top: 0 });
   }, []);
 

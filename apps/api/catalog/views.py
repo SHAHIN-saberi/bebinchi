@@ -145,3 +145,28 @@ class TitleDetailView(APIView):
         ).data
         payload["age_warning_fa"] = record.age_warning
         return Response(payload)
+
+
+class TitlePosterView(APIView):
+    """Serve cached local poster bytes over same-origin (/api/titles/<id>/poster/)."""
+
+    permission_classes = [AllowAny]
+
+    def get(self, request, title_id):
+        from django.http import HttpResponse
+
+        from .serializers import poster_file_for
+
+        path = poster_file_for(str(title_id))
+        if path is None:
+            raise ApiError(MSG_NOT_FOUND, status.HTTP_404_NOT_FOUND)
+        ext = path.suffix.lower()
+        content_type = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+        }.get(ext, "image/jpeg")
+        response = HttpResponse(path.read_bytes(), content_type=content_type)
+        response["Cache-Control"] = "public, max-age=86400"
+        return response

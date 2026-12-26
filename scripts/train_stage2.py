@@ -123,10 +123,10 @@ def graph_edges(
     for title_id in registry["catalogue"]:
         record = by_title.get(title_id, {})
         for genre in record.get("genres") or []:
-            if genre.get("intensity") is not None and genre.get("key"):
+            if genre.get("key"):
                 add(title_id, "HAS_GENRE", str(genre["key"]))
         for mood in record.get("moods") or []:
-            if mood.get("intensity") is not None and mood.get("key"):
+            if mood.get("key"):
                 add(title_id, "HAS_MOOD", str(mood["key"]))
         for person in record.get("directors") or []:
             add(title_id, "DIRECTED", str(person))
@@ -150,7 +150,7 @@ def graph_edges(
                 if len(parts) != 3:
                     continue
                 family, key, bucket = parts
-                if family == "genre" and bucket != "present":
+                if family == "genre":
                     add(title_id, "HAS_GENRE", key)
                 elif family == "mood":
                     add(title_id, "HAS_MOOD", key)
@@ -197,7 +197,10 @@ def _score_matrix(registry: dict, users: list[str], bundle):
         item_biases, item_vectors = model.get_item_representations(
             features=bundle.item_features_matrix
         )
-        return np.asarray(user_vectors @ item_vectors.T + user_biases[:, None] + item_biases[None, :])
+        return np.asarray(
+            user_vectors @ item_vectors.T + user_biases[:, None] + item_biases[None, :],
+            dtype=np.float32,
+        )
 
     # Compatibility fallback: compute the complete matrix before build_dataset
     # enters its per-user candidate loop.
@@ -252,6 +255,14 @@ def build_dataset(
     labels: list[int] = []
     pool_counts: list[int] = []
     negative_counts: list[int] = []
+    item_user_offset = len(graph_model.graph.user_ids) if hasattr(graph_model, "graph") else None
+    item_index_map = graph_model.graph.node_index if hasattr(graph_model, "graph") else None
+    catalogue_graph_indices = (
+        [item_index_map[f"title:{tid}"] for tid in catalogue]
+        if item_index_map is not None and all(f"title:{tid}" in item_index_map for tid in catalogue)
+        else None
+    )
+    user_index_map = graph_model.graph.node_index if hasattr(graph_model, "graph") else None
     for user_row, user_id in enumerate(users):
         pairs = by_user[user_id]
         positive_titles = list(dict.fromkeys(
@@ -282,11 +293,16 @@ def build_dataset(
 
         if graph_model is None:
             raise ValueError("real gcn_affinity requires a trained heterogeneous LightGCN")
-        affinities = np.asarray(
-            graph_model.affinity(
-                user_id, normalisation_titles, history=positive_history
-            ), dtype=np.float64
-        )
+        if catalogue_graph_indices is not None and user_index_map is not None and f"user:{user_id}" in user_index_map:
+            u_vec = graph_model.embeddings[user_index_map[f"user:{user_id}"]]
+            g_indices = [catalogue_graph_indices[pos] for pos in normalisation_positions]
+            affinities = graph_model.embeddings[g_indices] @ u_vec
+        else:
+            affinities = np.asarray(
+                graph_model.affinity(
+                    user_id, normalisation_titles, history=positive_history
+                ), dtype=np.float64
+            )
         if affinities.shape != (len(normalisation_titles),):
             raise ValueError("graph affinity returned the wrong candidate count")
 
@@ -342,7 +358,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        from sklearn.linear_model import LogisticRegression
         from apps.api.ml.stage2.lightgcn import LightGCN, build_graph
     except ImportError as exc:
         raise SystemExit(f"{exc}\nNumPy, SciPy and scikit-learn are image dependencies.") from exc
@@ -386,8 +401,9 @@ def main(argv: list[str] | None = None) -> int:
     if positives == 0 or positives == len(labels):
         raise SystemExit(f"degenerate labels ({positives} positive of {len(labels)})")
 
-    head = LogisticRegression(random_state=args.seed, max_iter=1000)
-    head.fit(rows, labels)
+    from apps.api.ml.stage2_rerank import MonotoneLogisticHead
+
+    head = MonotoneLogisticHead().fit(rows, labels)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     target = MODELS_DIR / STAGE2_NAME
     payload = {

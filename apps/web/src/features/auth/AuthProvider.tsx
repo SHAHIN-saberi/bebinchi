@@ -64,6 +64,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }): React
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
+export function useOptionalAuth(): AuthState | null {
+  return useContext(AuthContext);
+}
+
 export function useAuth(): AuthState {
   const context = useContext(AuthContext);
   if (context === null) {

@@ -175,3 +175,26 @@ def test_unknown_title_id_is_404_with_detail(api, graph):
     response = api.get("/api/titles/00000000-0000-4000-8000-000000000000/")
     assert response.status_code == 404
     assert response.json() == {"detail": "موردی پیدا نشد."}
+
+
+def test_poster_endpoint_serves_cached_local_poster_and_404_when_missing(api, graph, tmp_path, settings):
+    drama, _, _ = seed(graph)
+    settings.DATA_ROOT = tmp_path
+    missing_resp = api.get(f"/api/titles/{drama.id}/poster/")
+    assert missing_resp.status_code == 404
+
+    posters_dir = tmp_path / "posters"
+    posters_dir.mkdir(parents=True, exist_ok=True)
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+    (posters_dir / f"{drama.id}.jpg").write_bytes(jpeg_bytes)
+
+    list_item = next(
+        row for row in api.get("/api/titles/").json()["results"]
+        if row["id"] == drama.id
+    )
+    assert list_item["poster_url"] == f"/api/titles/{drama.id}/poster/"
+
+    poster_resp = api.get(list_item["poster_url"])
+    assert poster_resp.status_code == 200
+    assert poster_resp["Content-Type"] == "image/jpeg"
+    assert poster_resp.content == jpeg_bytes

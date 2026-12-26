@@ -11,5 +11,6 @@ app_name = "catalog"
 urlpatterns = [
     path("titles/", views.TitleListView.as_view(), name="title-list"),
     path("titles/<uuid:title_id>/", views.TitleDetailView.as_view(), name="title-detail"),
+    path("titles/<uuid:title_id>/poster/", views.TitlePosterView.as_view(), name="title-poster"),
     path("profile/photo/", MyPhotoRawView.as_view(), name="profile-photo"),
 ]

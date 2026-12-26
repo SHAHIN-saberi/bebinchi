@@ -11,6 +11,7 @@ interface InfiniteListProps<T> {
   emptyState: React.ReactNode;
   endState?: React.ReactNode;
   label: string;
+  listClassName?: string;
 }
 
 /**
@@ -33,6 +34,7 @@ export function InfiniteList<T>({
   emptyState,
   endState,
   label,
+  listClassName = "grid gap-3",
 }: InfiniteListProps<T>): React.ReactElement {
   const sentinel = useRef<HTMLDivElement | null>(null);
 
@@ -61,7 +63,7 @@ export function InfiniteList<T>({
 
   return (
     <section aria-label={label}>
-      <ul className="grid gap-3">
+      <ul className={listClassName}>
         {items.map((item, index) => (
           <li key={index}>{renderItem(item, index)}</li>
         ))}

@@ -81,3 +81,29 @@ def test_invalid_relation_and_nonpositive_weights_are_not_silently_training_edge
         build_graph(["u"], ["i"], [("u", "UNKNOWN", "i", 1.0)])
     graph = build_graph(["u"], ["i"], [("u", "INTERACTED", "i", 0.0)])
     assert graph.positive_interactions == []
+
+
+def test_bpr_and_affinity_use_global_node_index_for_items_not_user_rows():
+    """Regression: item_index is 0-based inside item_ids, while embeddings are indexed by node_index."""
+    edges = [
+        ("u1", "INTERACTED", "i1", 1.0),
+        ("u2", "INTERACTED", "i2", 1.0),
+        ("u3", "INTERACTED", "i1", 1.0),
+        ("i1", "HAS_GENRE", "drama", 1.0),
+        ("i2", "HAS_GENRE", "comedy", 1.0),
+    ]
+    graph = build_graph(["u1", "u2", "u3"], ["i1", "i2"], edges)
+    model = LightGCN(graph, dimensions=8, layers=2, epochs=10, batch_size=2, seed=11).fit()
+    # u1 liked i1 (not i2); u3 liked i1; u2 liked i2 (not i1).
+    # Global node indices of items must be >= len(user_ids) = 3, never 0 or 1.
+    assert graph.node_index["title:i1"] >= len(graph.user_ids)
+    # Scores via affinity() must equal direct dot product with node_index embeddings.
+    u1_scores = model.affinity("u1", ["i1", "i2"])
+    direct = np.array([
+        model.embeddings[graph.node_index["title:i1"]] @ model.embeddings[graph.node_index["user:u1"]],
+        model.embeddings[graph.node_index["title:i2"]] @ model.embeddings[graph.node_index["user:u1"]],
+    ])
+    assert np.allclose(u1_scores, direct)
+    # Unseen user folding in i1 must match direct mean of node_index["title:i1"], not user row 0.
+    unseen_vec = model.user_embedding("unseen", history={"i1"})
+    assert np.allclose(unseen_vec, model.embeddings[graph.node_index["title:i1"]])

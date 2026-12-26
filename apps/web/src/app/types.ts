@@ -11,11 +11,12 @@ export interface TitleCard {
   age_band: string;
   age_rating_is_fallback: boolean;
   genres: Array<{ key: string; label_fa: string }>;
-  poster_url: null;
+  poster_url: string | null;
 }
 
 export interface TitleDetail extends TitleCard {
   synopsis_fa: string | null;
+  synopsis_en?: string | null;
   runtime_minutes: number | null;
   directors: Array<{ person_id: string; name: string }>;
   cast: Array<{ person_id: string; name: string; role: "actor" | "voice_actor" }>;
@@ -39,6 +40,7 @@ export interface TitleDetail extends TitleCard {
     title_original: string;
     release_year: number | null;
     age_band: string;
+    poster_url?: string | null;
   }>;
   age_warning_fa: string;
 }

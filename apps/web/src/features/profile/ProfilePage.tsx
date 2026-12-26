@@ -47,10 +47,20 @@ export function ProfilePage(): React.ReactElement {
       return;
     }
 
+    const normalizedAge = age
+      .trim()
+      .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+      .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+    const parsedAge = normalizedAge === "" ? null : Number(normalizedAge);
+    if (parsedAge !== null && (!Number.isInteger(parsedAge) || parsedAge < 13 || parsedAge > 120)) {
+      setError("سن باید عددی صحیح بین ۱۳ تا ۱۲۰ سال باشد.");
+      return;
+    }
+
     const payload: Record<string, unknown> = {
       // An empty box means "unset", which the API spells `null`.
       display_name: displayName === "" ? null : displayName,
-      age_years: age === "" ? null : Number(age),
+      age_years: parsedAge,
     };
 
     try {

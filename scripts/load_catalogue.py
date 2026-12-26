@@ -85,8 +85,8 @@ def _credits(record: dict) -> list[dict]:
                 "person_id": person_id,
                 "role": role,
                 "billing_order": index if role in ("actor", "voice_actor") else None,
-                "name_en": alias.get("name_en"),
-                "name_fa": alias.get("name_fa"),
+                "name_en": (alias.get("name_en") or "").strip() or None,
+                "name_fa": (alias.get("name_fa") or "").strip() or None,
                 "source": alias.get("source") or "wikidata",
                 "confidence": "verified",
             })
@@ -184,8 +184,8 @@ def load_payload(catalogue: list[dict]) -> list[dict]:
             seen_people.add(person_id)
             people.append({
                 "id": person_id,
-                "name_en": alias.get("name_en"),
-                "name_fa": alias.get("name_fa"),
+                "name_en": (alias.get("name_en") or "").strip() or None,
+                "name_fa": (alias.get("name_fa") or "").strip() or None,
                 "source_primary": "wikidata",
                 "aliases": [{
                     "source": alias.get("source") or "wikidata",
@@ -263,6 +263,7 @@ def load_payload(catalogue: list[dict]) -> list[dict]:
 TITLE_QUERY = """
 UNWIND $rows AS row
 MERGE (t:Title {id: row.id})
+ON CREATE SET t.created_at_utc = $now
 SET t.title_fa = row.title_fa,
     t.title_original = row.title_original,
     t.title_en = row.title_en,
@@ -283,7 +284,6 @@ SET t.title_fa = row.title_fa,
     t.source_primary = row.source_primary,
     t.source_version = row.source_version,
     t.updated_at_utc = $now
-ON CREATE SET t.created_at_utc = $now
 RETURN count(t) AS touched
 """
 
@@ -414,6 +414,62 @@ MATCH (t:Title {id: row.id})
 MERGE (node:Country {key: code})
 MERGE (t)-[:FROM_COUNTRY]->(node)
 """
+SIMILAR_TO_QUERY = """
+UNWIND $rows AS rel
+MATCH (a:Title {id: rel.source}), (b:Title {id: rel.target})
+MERGE (a)-[s:SIMILAR_TO]->(b)
+SET s.score = rel.score
+"""
+
+
+def _build_similar_edges(rows: list[dict], top_k: int = 6) -> list[dict]:
+    """Compute top-k symmetric content-similarity candidates per title."""
+    from collections import defaultdict
+    import math
+
+    features: dict[str, dict[str, float]] = {}
+    inverted: dict[str, list[str]] = defaultdict(list)
+    norms: dict[str, float] = {}
+    for row in rows:
+        tid = row["id"]
+        vec: dict[str, float] = {}
+        vec[f"type:{row['content_type']}"] = 1.0
+        for g in row.get("genres") or []:
+            vec[f"g:{g['key']}"] = 2.0
+        for m in row.get("moods") or []:
+            vec[f"m:{m['key']}"] = 1.2
+        for c in row.get("credits") or []:
+            w = 2.5 if c.get("role") == "director" else 1.5
+            vec[f"p:{c['person_id']}"] = w
+        features[tid] = vec
+        norms[tid] = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+        for feat in vec:
+            if not feat.startswith("type:"):
+                inverted[feat].append(tid)
+
+    edges: list[dict] = []
+    for tid, vec in features.items():
+        scores: dict[str, float] = defaultdict(float)
+        for feat, w in vec.items():
+            if feat.startswith("type:"):
+                continue
+            postings = inverted.get(feat, [])
+            if len(postings) > 600:
+                continue
+            for other in postings:
+                if other != tid:
+                    scores[other] += w * features[other].get(feat, 0.0)
+        if not scores:
+            continue
+        scored = [
+            (round(dot / (norms[tid] * norms[other]), 4), other)
+            for other, dot in scores.items()
+        ]
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        for sim, other in scored[:top_k]:
+            if sim > 0.05:
+                edges.append({"source": tid, "target": other, "score": sim})
+    return edges
 SERIES_QUERY = """
 UNWIND $rows AS row
 UNWIND row.series_refs AS ref
@@ -507,6 +563,12 @@ def main(argv: list[str] | None = None) -> int:
                 session.run(query, rows=batch, now=now).consume()
             written += len(batch)
             print(f"  loaded {min(start + BATCH, len(rows))}/{len(rows)}")
+        similar_rows = _build_similar_edges(rows)
+        if similar_rows:
+            session.run("MATCH ()-[s:SIMILAR_TO]->() DELETE s").consume()
+            for start in range(0, len(similar_rows), BATCH * 4):
+                session.run(SIMILAR_TO_QUERY, rows=similar_rows[start : start + BATCH * 4]).consume()
+            print(f"  loaded {len(similar_rows)} SIMILAR_TO edges")
 
     # Read back through the same repository the API uses.  Check the imported
     # IDs rather than total graph count: a missing series parent may be a
