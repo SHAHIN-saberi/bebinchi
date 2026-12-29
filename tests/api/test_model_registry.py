@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import pickle
 from pathlib import Path
 
 import pytest
@@ -101,6 +102,21 @@ def test_missing_values_produce_no_feature_rather_than_a_placeholder():
     assert module.item_features(record) == ["type:film"]
 
 
+def test_stage1_features_keep_only_the_approved_identity_families():
+    module = load_script()
+    features = module.item_features({
+        "id": "t3",
+        "content_type": "film",
+        "directors": ["d1", "d2"],
+        "voice_actor_ids": ["voice-1"],
+        "series_id": "series-1",
+    })
+    assert "dir:d1" in features and "dir:d2" in features
+    assert "series_flag" in features
+    assert not any(feature.startswith("voice_actor:") for feature in features)
+    assert not any(feature.startswith("series:") for feature in features)
+
+
 def test_runtime_classes_follow_the_approved_cut_points():
     module = load_script()
     assert module.runtime_class(99) == "short"
@@ -134,6 +150,22 @@ def test_registry_declares_the_five_user_feature_columns():
     assert USER_AGE_BUCKETS == ("13-17", "18-24", "25-34", "35-44", "45+")
 
 
+def test_missing_stage2_artefact_uses_the_stage1_only_fallback(models_dir):
+    (models_dir / "stage1.pkl").write_bytes(pickle.dumps(object()))
+    registry = {
+        "model_version": "test-stage1-only",
+        "catalogue": ["t1"],
+        "stage1": {
+            "path": "stage1.pkl", "item_features": {}, "user_features": {},
+        },
+        "stage2": {"path": "missing-stage2.pkl"},
+    }
+    (models_dir / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
+    engine = inference.load_engine()
+    assert engine.has_stage2 is False
+    assert engine._stage2 is None
+
+
 def test_registry_written_by_the_script_is_readable_by_the_loader(models_dir):
     """End to end without a model: build a registry, then have the API read it.
 
@@ -158,6 +190,20 @@ def test_registry_written_by_the_script_is_readable_by_the_loader(models_dir):
         "age_user:13-17", "age_user:18-24", "age_user:25-34",
         "age_user:35-44", "age_user:45+",
     }
+    assert {
+        key: payload["stage1"][key]
+        for key in (
+            "loss", "no_components", "learning_rate", "epochs", "num_threads",
+            "user_alpha", "item_alpha", "random_state",
+        )
+    } == {
+        "loss": "logistic", "no_components": 64, "learning_rate": 0.05,
+        "epochs": 30, "num_threads": 1, "user_alpha": 1e-6,
+        "item_alpha": 1e-6, "random_state": 20261019,
+    }
+    assert not {
+        "max_sampled", "learning_schedule", "rho", "epsilon", "patience",
+    } & set(payload["stage1"])
     # The registry exists but `stage1.pkl` does not: the loader must fail on
     # the *artefact*, not on the manifest, and the service maps that to 503.
     # `RuntimeError` is accepted alongside `FileNotFoundError` because

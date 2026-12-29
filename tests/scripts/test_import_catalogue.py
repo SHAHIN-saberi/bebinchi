@@ -70,6 +70,20 @@ def test_external_ids_are_preserved_for_the_training_crosswalk(importer) -> None
     assert record["tmdb_ids"] == ["456"]
 
 
+def test_movie_lens_provenance_distinguishes_raw_and_reviewed_ids(importer) -> None:
+    record = importer.build_record(
+        {**{f: "" for f in FIELDS}, "qid": "Q100", "title_en": "A Film",
+         "media_types": "film", "movielens_ids": "10", "movielens_id": "11"},
+        {}, importer.Review(),
+    )
+    aliases = {
+        (alias["source"], alias["source_id"]): alias
+        for alias in record["aliases"]
+    }
+    assert aliases[("movielens", "10")]["match_method"] == "unreviewed"
+    assert aliases[("movielens", "11")]["match_method"] == "reviewed"
+
+
 def test_multiple_native_media_types_go_to_review(importer) -> None:
     """C-468 forbids precedence: ``film|animated film`` is ambiguous source data."""
     review = importer.Review()
@@ -304,6 +318,29 @@ def test_end_to_end_writes_sorted_json_and_review(tmp_path: Path, importer) -> N
     assert {record["source_id"]: record["id"] for record in second} == first_ids
     rows = list(csv.DictReader((review / "catalogue_unmapped.csv").open(encoding="utf-8")))
     assert {row["value"] for row in rows} == {"nope", "podcast"}
+
+
+def test_curated_movielens_alias_is_reviewed_but_plural_stays_unreviewed(importer) -> None:
+    review = importer.Review()
+    record = importer.build_record(
+        {
+            **{field: "" for field in FIELDS},
+            "qid": "Q10", "title_en": "Film", "media_types": "film",
+            "movielens_id": "10", "movielens_ids": "10|11",
+        },
+        {}, review,
+    )
+    aliases = [
+        alias for alias in record["aliases"] if alias.get("source") == "movielens"
+    ]
+    assert {(alias["source_id"], alias["match_method"]) for alias in aliases} == {
+        ("10", "reviewed"), ("10", "unreviewed"), ("11", "unreviewed"),
+    }
+    from scripts.prepare_movielens import reviewed_movielens_ids
+
+    assert reviewed_movielens_ids(record) == {"10"}
+    # The dedicated singular field is also accepted by the output schema.
+    assert record["movielens_id"] == "10"
 
 
 def test_cli_refuses_to_write_when_import_lock_is_held(tmp_path: Path, importer) -> None:

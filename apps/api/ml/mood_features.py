@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Iterable, Mapping
 
-from apps.api.catalog.taxonomy.age import intensity_bucket
+from apps.api.catalog.taxonomy.age import intensity_bucket, is_missing_intensity
 
 MOOD_CENTRES = {"low": 2, "mid": 5, "high": 8, "top": 10}
 
@@ -28,13 +28,9 @@ def mood_value(intensity: int | None) -> int | None:
     value.  Valid values use the bucket centres already used by
     ``scripts/train_stage2.py`` (2, 5, 8, 10).
     """
-    if intensity is None:
+    if is_missing_intensity(intensity):
         return None
-    try:
-        numeric = int(intensity)
-    except (TypeError, ValueError):
-        return None
-    return mood_bucket_value(intensity_bucket(numeric))
+    return mood_bucket_value(intensity_bucket(intensity))
 
 
 def moods_from_features(features: Iterable[str] | None) -> dict[str, int]:

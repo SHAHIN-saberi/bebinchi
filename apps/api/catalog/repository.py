@@ -159,6 +159,7 @@ def list_titles(filters: dict[str, Any], sort: str, skip: int, limit: int) -> li
 
 
 def get_title(title_id: str) -> TitleRecord | None:
+    """Return one complete internal record for detail and recommendation reads."""
     query = f"""
         MATCH (t:Title {{id: $title_id}})
         OPTIONAL MATCH (t)-[hg:HAS_GENRE|HAS_SUBGENRE|HAS_AUDIENCE]->(g)
@@ -196,12 +197,20 @@ def get_title(title_id: str) -> TitleRecord | None:
             target_id: other.id,
             target_title: coalesce(other.title_fa, other.title_original)
         }}) AS relations
+        OPTIONAL MATCH (t)-[:IN_LANGUAGE]->(language:Language)
+        WITH t, genres, moods, advisories, credits, relations,
+             collect(DISTINCT language.key) AS languages
+        OPTIONAL MATCH (t)-[:FROM_COUNTRY]->(country:Country)
+        WITH t, genres, moods, advisories, credits, relations, languages,
+             collect(DISTINCT country.key) AS countries
         RETURN {BASE_PROJECTION},
                [x IN genres WHERE x.key IS NOT NULL] AS genres,
                [x IN moods WHERE x.key IS NOT NULL] AS moods,
                [x IN advisories WHERE x.key IS NOT NULL] AS advisories,
                [x IN credits WHERE x.person_id IS NOT NULL] AS credits,
-               [x IN relations WHERE x.target_id IS NOT NULL] AS relations
+               [x IN relations WHERE x.target_id IS NOT NULL] AS relations,
+               [x IN languages WHERE x IS NOT NULL] AS languages,
+               [x IN countries WHERE x IS NOT NULL] AS countries
     """
     rows = _run(query, title_id=title_id)
     if not rows or rows[0].get("id") is None:
@@ -223,14 +232,66 @@ def similar_titles(title_id: str, limit: int = 6) -> list[TitleRecord]:
 
 
 def titles_by_ids(title_ids: list[str]) -> dict[str, TitleRecord]:
-    """Batch fetch used by recommendation and comment rendering."""
+    """Batch fetch the complete internal record used by recommendations.
+
+    The public catalogue list intentionally has a smaller projection.  This
+    batch read must not silently drop mood intensities, credit roles, series
+    references, languages, or countries: those values feed Stage-1/Stage-2
+    features and reason codes.  No additional HTTP response field is exposed.
+    """
     if not title_ids:
         return {}
     query = f"""
         MATCH (t:Title) WHERE t.id IN $ids
-        OPTIONAL MATCH (t)-[hg:HAS_GENRE|HAS_SUBGENRE]->(g)
-        WITH t, collect(DISTINCT {{key: g.key, layer: hg.layer}}) AS genres
-        RETURN {BASE_PROJECTION}, genres
+        OPTIONAL MATCH (t)-[hg:HAS_GENRE|HAS_SUBGENRE|HAS_AUDIENCE]->(g)
+        WITH t, collect(DISTINCT {{
+            key: g.key, layer: hg.layer, intensity: hg.intensity,
+            confidence: hg.confidence, source: hg.source
+        }}) AS genres
+        OPTIONAL MATCH (t)-[hm:HAS_MOOD]->(m:Mood)
+        WITH t, genres, collect(DISTINCT {{
+            key: m.key, intensity: hm.intensity, confidence: hm.confidence
+        }}) AS moods
+        OPTIONAL MATCH (t)-[ha:HAS_ADVISORY]->(a:Advisory)
+        WITH t, genres, moods, collect(DISTINCT {{
+            key: a.key, presence: ha.presence, severity: ha.severity
+        }}) AS advisories
+        OPTIONAL MATCH (t)-[c:DIRECTED|ACTED_IN|VOICE_ACTED_IN]->(p:Person)
+        WITH t, genres, moods, advisories, collect(DISTINCT {{
+            person_id: p.id,
+            name: CASE
+                WHEN p.name_fa IS NOT NULL AND p.name_fa <> '' THEN p.name_fa
+                ELSE coalesce(p.name_en, '')
+            END,
+            role: CASE type(c)
+                    WHEN 'DIRECTED' THEN 'director'
+                    WHEN 'ACTED_IN' THEN 'actor'
+                    ELSE 'voice_actor' END,
+            billing_order: c.billing_order
+        }}) AS credits
+        OPTIONAL MATCH (t)-[rel:PART_OF_SERIES|ADAPTATION_OF|SPIN_OFF_OF]->(other:Title)
+        WITH t, genres, moods, advisories, credits, collect(DISTINCT {{
+            relation: CASE type(rel)
+                       WHEN 'PART_OF_SERIES' THEN 'part_of_series'
+                       WHEN 'ADAPTATION_OF' THEN 'adaptation_of'
+                       ELSE 'spin_off_of' END,
+            target_id: other.id,
+            target_title: coalesce(other.title_fa, other.title_original)
+        }}) AS relations
+        OPTIONAL MATCH (t)-[:IN_LANGUAGE]->(language:Language)
+        WITH t, genres, moods, advisories, credits, relations,
+             collect(DISTINCT language.key) AS languages
+        OPTIONAL MATCH (t)-[:FROM_COUNTRY]->(country:Country)
+        WITH t, genres, moods, advisories, credits, relations, languages,
+             collect(DISTINCT country.key) AS countries
+        RETURN {BASE_PROJECTION},
+               [x IN genres WHERE x.key IS NOT NULL] AS genres,
+               [x IN moods WHERE x.key IS NOT NULL] AS moods,
+               [x IN advisories WHERE x.key IS NOT NULL] AS advisories,
+               [x IN credits WHERE x.person_id IS NOT NULL] AS credits,
+               [x IN relations WHERE x.target_id IS NOT NULL] AS relations,
+               [x IN languages WHERE x IS NOT NULL] AS languages,
+               [x IN countries WHERE x IS NOT NULL] AS countries
     """
     return {
         row["id"]: record_from_node(row)

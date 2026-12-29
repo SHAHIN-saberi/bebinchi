@@ -13,13 +13,14 @@ here would silently degrade quality without any test failing.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import pickle
 from pathlib import Path
 
 from django.conf import settings
 
-from apps.api.catalog.taxonomy.age import intensity_bucket
+from apps.api.catalog.taxonomy.age import intensity_bucket, is_missing_intensity
 
 from .mood_features import title_moods
 
@@ -49,17 +50,37 @@ def genre_feature(key: str, intensity: int | None) -> str | None:
     those rows removed 1,150 catalogue genres from the model; a presence
     feature preserves the graph relation without inventing an intensity.
     """
-    if intensity is None:
+    if is_missing_intensity(intensity):
         return f"genre:{key}:present"
     bucket = intensity_bucket(intensity)
     return f"genre:{key}:{bucket}" if bucket else None
 
 
 def mood_feature(key: str, intensity: int | None) -> str | None:
-    if intensity is None:
+    if is_missing_intensity(intensity):
         return None
     bucket = intensity_bucket(intensity)
     return f"mood:{key}:{bucket}" if bucket else None
+
+
+def fold_in_negative_representation(
+    positive_representation,
+    negative_representation,
+    penalty: float = 0.35,
+):
+    """Subtract the negative-history vector effect from a positive vector.
+
+    The helper is intentionally NumPy-only and accepts either one vector or a
+    batch of vectors.  It is kept separate from scoring so the penalty can be
+    unit-tested without a Django or LightFM installation.
+    """
+    import numpy as np
+
+    positive = np.asarray(positive_representation, dtype=np.float64)
+    negative = np.asarray(negative_representation, dtype=np.float64)
+    if negative.size == 0:
+        return positive
+    return positive - float(penalty) * negative
 
 
 class TrainedEngine(Engine):
@@ -68,10 +89,18 @@ class TrainedEngine(Engine):
     def __init__(self, registry: dict):
         super().__init__(registry)
         self._stage1 = self._load_pickle(registry["stage1"]["path"])
-        self._stage2 = (
-            self._load_pickle(registry["stage2"]["path"])
-            if registry.get("stage2") else None
-        )
+        try:
+            self._stage2 = (
+                self._load_pickle(registry["stage2"]["path"])
+                if registry.get("stage2") else None
+            )
+        except FileNotFoundError:
+            # A registry can outlive a deleted/retrained Stage-2 artefact.  The
+            # approved degradation is Stage-1-only, not a 503 for Stage 1 too.
+            # Other pickle errors remain visible rather than being hidden as a
+            # missing model.
+            self._stage2 = None
+            self.has_stage2 = False
         self._feature_index: dict[str, list[int]] = registry["stage1"]["item_features"]
         # Feature → column index for the *user* matrix; absent in a registry
         # written before user features existed, which degrades to no age
@@ -108,7 +137,12 @@ class TrainedEngine(Engine):
             return None
 
     def _positive_history(self, user_id: str, fallback: set[str]) -> set[str]:
-        """Prefer strictly positive ratings/events when Neo4j is live; fallback to `fallback` in tests."""
+        """Prefer strictly positive ratings/events when Neo4j is live.
+
+        An overridden history method is a test/offline stub and retains the
+        legacy fallback behavior.  On a live graph an empty positive set is
+        authoritative; it must not turn negative-only history into positives.
+        """
         from apps.api.interactions import graph
 
         if type(self)._user_history is not TrainedEngine._user_history or "_user_history" in self.__dict__:
@@ -117,10 +151,53 @@ class TrainedEngine(Engine):
         if fn is None:
             return fallback
         try:
-            pos = fn(str(user_id))
-            return pos if pos else fallback
-        except Exception:
-            return fallback
+            return fn(str(user_id))
+        except Exception as exc:
+            # Broad engagement history contains dislikes and neutral ratings;
+            # using it after a failed preference query would turn negatives
+            # into positive evidence.  Fail closed instead.
+            logger.warning("stage1_positive_history_unavailable user=%s", user_id, exc_info=True)
+            raise RuntimeError("positive preference history unavailable") from exc
+
+    def _negative_history(self, user_id: str, fallback: set[str]) -> set[str]:
+        """Read DISLIKED/SKIPPED/low-rating history without changing test stubs."""
+        if type(self)._user_history is not TrainedEngine._user_history or "_user_history" in self.__dict__:
+            return set()
+        from apps.api.interactions import graph
+
+        fn = getattr(graph, "negative_preference_title_ids", None)
+        if fn is None:
+            return set()
+        try:
+            return fn(str(user_id))
+        except Exception as exc:
+            logger.warning("stage1_negative_history_unavailable user=%s", user_id, exc_info=True)
+            raise RuntimeError("negative preference history unavailable") from exc
+
+    def _negative_penalty(self) -> float:
+        bundle_value = getattr(self._stage1, "fold_in_negative_penalty", None)
+        if bundle_value is None:
+            bundle_value = self.registry.get("stage1", {}).get(
+                "fold_in_negative_penalty", 0.35
+            )
+        return float(bundle_value)
+
+    def _apply_negative_fold_in(self, scores, negative_history: set[str]):
+        """Subtract negative item-vector effects from known-user scores."""
+        if not negative_history:
+            return scores
+        model = self._stage1.model
+        _item_biases, item_representations = model.get_item_representations(
+            features=self._stage1.item_features_matrix
+        )
+        positions = {title: index for index, title in enumerate(self._catalogue)}
+        negative_positions = [positions[title] for title in negative_history if title in positions]
+        if not negative_positions:
+            return scores
+        negative_vector = item_representations[negative_positions].mean(axis=0)
+        # If scores = I @ u + biases, replacing u by u-penalty*n gives
+        # exactly this adjustment and leaves both bias terms unchanged.
+        return scores - self._negative_penalty() * (item_representations @ negative_vector)
 
     def _trained_user_row(self, user_id: str):
         """Return the fitted identity+profile row for a training user, if any."""
@@ -139,14 +216,20 @@ class TrainedEngine(Engine):
             return matrix[mapping[user_id]]
         return None
 
-    def _history_scores(self, user_id: str, history: set[str], one_row):
-        """Score a local user whose history was not a Stage-1 training user.
+    def _history_scores(
+        self,
+        user_id: str,
+        history: set[str],
+        one_row,
+        negative_history: set[str] | None = None,
+    ):
+        """Score a local user from positive and explicit negative history.
 
         LightFM represents a user as a weighted sum of user-feature vectors.
-        For an unseen local account there is no identity row to look up, so we
-        use the mean item representation of that account's actual history and
-        add the profile representation.  This is computed from the fitted
-        representations, rather than pretending the account is a cold user.
+        For an unseen local account there is no identity row to look up, so the
+        mean positive item representation is combined with the profile row;
+        ``fold_in_negative_penalty`` subtracts the mean DISLIKED/SKIPPED/low
+        rating item representation before scoring.
         """
         import numpy as np
 
@@ -159,9 +242,21 @@ class TrainedEngine(Engine):
             title_id: index for index, title_id in enumerate(self._catalogue)
         }
         history_positions = [positions[title] for title in history if title in positions]
-        if not history_positions:
+        negative_positions = [
+            positions[title] for title in (negative_history or set()) if title in positions
+        ]
+        if not history_positions and not negative_positions:
             return np.zeros(len(self._catalogue), dtype=np.float32)
-        history_representation = item_representations[history_positions].mean(axis=0)
+        history_representation = (
+            item_representations[history_positions].mean(axis=0)
+            if history_positions
+            else np.zeros(item_representations.shape[1], dtype=np.float64)
+        )
+        if negative_positions:
+            negative_representation = item_representations[negative_positions].mean(axis=0)
+            history_representation = fold_in_negative_representation(
+                history_representation, negative_representation, self._negative_penalty()
+            )
         user_representation = history_representation + user_representations[0]
         return (
             item_representations @ user_representation
@@ -193,6 +288,8 @@ class TrainedEngine(Engine):
             # path; silently taking the cold branch here would hide an outage.
             raise RuntimeError("Neo4j history unavailable; refusing cold-start fallback")
         trained_row = self._trained_user_row(user_id) if history else None
+        pos_history = self._positive_history(user_id, history) if history else set()
+        negative_history = self._negative_history(user_id, history) if history else set()
         if history and trained_row is not None:
             # A training user retains both its identity feature and profile
             # features; this is the real-history path, not the cold path.
@@ -205,11 +302,20 @@ class TrainedEngine(Engine):
                 user_features=user_features,
                 item_features=self._stage1.item_features_matrix,  # type: ignore[attr-defined]
             )
-        elif history:
-            pos_history = self._positive_history(user_id, history)
-            scores = self._history_scores(user_id, pos_history, one_row)
+            scores = self._apply_negative_fold_in(scores, negative_history)
+        elif history and (pos_history or negative_history):
+            if negative_history:
+                scores = self._history_scores(
+                    user_id, pos_history, one_row, negative_history=negative_history
+                )
+            else:
+                # Keep the original three-argument call for lightweight test
+                # doubles and older bundled models.
+                scores = self._history_scores(user_id, pos_history, one_row)
         else:
-            # Only an actually empty history uses the profile-only cold path.
+            # An actually empty preference history uses the profile-only cold
+            # path.  A neutral rating can make engagement non-empty without
+            # providing a positive or negative preference vector.
             user_features = sparse.csr_matrix(
                 np.tile(np.asarray(one_row.todense()), (count, 1))
             )
@@ -363,11 +469,43 @@ class TrainedEngine(Engine):
         if history is None:
             raise RuntimeError("Neo4j history unavailable; cannot compute Stage-2 affinity")
         pos_history = self._positive_history(user_id, history) if history else history
+        negative_history = self._negative_history(user_id, history) if history else set()
         values = None
         if model is not None and hasattr(model, "affinity"):
-            values = model.affinity(user_id, title_ids, history=pos_history)
+            if negative_history:
+                # Only a genuine legacy signature may omit the penalty.  Do
+                # not catch TypeError from inside a current model and silently
+                # retry without negative fold-in.
+                try:
+                    signature = inspect.signature(model.affinity)
+                except (TypeError, ValueError):
+                    signature = None
+                accepts_negative = signature is None or any(
+                    (
+                        parameter.name == "negative_history"
+                        and parameter.kind in (
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                            inspect.Parameter.KEYWORD_ONLY,
+                        )
+                    )
+                    or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in signature.parameters.values()
+                )
+                if accepts_negative:
+                    values = model.affinity(
+                        user_id,
+                        title_ids,
+                        history=pos_history,
+                        negative_history=negative_history,
+                    )
+                else:
+                    values = model.affinity(user_id, title_ids, history=pos_history)
+            else:
+                values = model.affinity(user_id, title_ids, history=pos_history)
         elif isinstance(artifact, dict) and "user_embeddings" in artifact:
-            values = self._embedding_dict_affinity(artifact, user_id, title_ids, pos_history)
+            values = self._embedding_dict_affinity(
+                artifact, user_id, title_ids, pos_history, negative_history
+            )
         if values is None:
             # A logistic-head-only artefact is not a heterogeneous LightGCN.
             # Fail explicitly rather than renaming a Stage-1 dot product as
@@ -386,8 +524,14 @@ class TrainedEngine(Engine):
         for candidate, value in zip(candidates, values):
             candidate.gcn_affinity = float(value)
 
-    def _embedding_dict_affinity(self, artifact: dict, user_id: str,
-                                 title_ids: list[str], history: set[str]):
+    def _embedding_dict_affinity(
+        self,
+        artifact: dict,
+        user_id: str,
+        title_ids: list[str],
+        history: set[str],
+        negative_history: set[str] | None = None,
+    ):
         import numpy as np
 
         user_embeddings = np.asarray(artifact["user_embeddings"], dtype=np.float64)
@@ -397,12 +541,22 @@ class TrainedEngine(Engine):
         item_index = artifact.get("item_index", {title: i for i, title in enumerate(catalogue)})
         key = str(user_id)
         if key in user_index:
-            user_vector = user_embeddings[int(user_index[key])]
+            user_vector = user_embeddings[int(user_index[key])].copy()
         else:
             positions = [int(item_index[title]) for title in history if title in item_index]
-            if not positions:
+            if not positions and not negative_history:
                 return None
-            user_vector = item_embeddings[positions].mean(axis=0)
+            user_vector = (
+                item_embeddings[positions].mean(axis=0)
+                if positions
+                else np.zeros(item_embeddings.shape[1], dtype=np.float64)
+            )
+        if negative_history:
+            negative_positions = [
+                int(item_index[title]) for title in negative_history if title in item_index
+            ]
+            if negative_positions:
+                user_vector -= self._negative_penalty() * item_embeddings[negative_positions].mean(axis=0)
         positions = [int(item_index[title]) for title in title_ids if title in item_index]
         if len(positions) != len(title_ids):
             return None

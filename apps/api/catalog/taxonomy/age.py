@@ -57,15 +57,38 @@ def age_user_bucket(age: int | None) -> str | None:
     return None                       # below the approved registration floor
 
 
-def intensity_bucket(intensity: int | None) -> str | None:
-    """Model bucket for a 1–10 intensity; 0 and unknown produce no feature (C-472)."""
-    if intensity is None or intensity <= 0:
+def is_missing_intensity(intensity) -> bool:
+    """Return whether an intensity is unknown rather than an assessed zero.
+
+    JSON/CSV exports variously represent an unknown value as ``None`` or an
+    empty string.  Both are missing; numeric zero is deliberately *not*
+    missing because it is an explicit assessment (C-009/C-472).
+    """
+    return intensity is None or (
+        isinstance(intensity, str) and not intensity.strip()
+    )
+
+
+def intensity_bucket(intensity: int | float | str | None) -> str | None:
+    """Model bucket for a 1–10 intensity; 0 and unknown produce no feature.
+
+    Catalogue JSON and offline CSV inputs can contain numeric strings.  Keep
+    coercion here, next to the single bucket definition, so Stage-1, Stage-2,
+    and the live runtime all make the same zero/null decision.
+    """
+    if is_missing_intensity(intensity):
         return None
-    if intensity <= 3:
+    try:
+        value = float(intensity)
+    except (TypeError, ValueError):
+        return None
+    if value != value or value in (float("inf"), float("-inf")) or value <= 0:
+        return None
+    if value <= 3:
         return "low"
-    if intensity <= 6:
+    if value <= 6:
         return "mid"
-    if intensity <= 9:
+    if value <= 9:
         return "high"
     return "top"
 

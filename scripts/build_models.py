@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,27 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = REPO_ROOT / "models"
 REGISTRY_NAME = "registry.json"
+
+# C-478's production starting point.  Optimizer knobs belonging to other
+# losses (max_sampled/rho/etc.) and validation-only early stopping are not
+# silently promoted into this manifest.
+STAGE1_DEFAULTS = {
+    "loss": "logistic",
+    "no_components": 64,
+    "learning_rate": 0.05,
+    "epochs": 30,
+    "num_threads": 1,
+    "user_alpha": 1e-6,
+    "item_alpha": 1e-6,
+    "user_identity_features": True,
+    "item_identity_features": True,
+}
+
+
+def default_train_seed() -> int:
+    """Read the approved global seed without requiring Django at CLI import."""
+    return int(os.environ.get("BBCHI_TRAIN_SEED", "20261019"))
+
 
 # Both the repository root (for `apps.*`) and `apps/api` (for the bare
 # module names some scripts use) must be importable; without the root the
@@ -48,70 +70,206 @@ sys.path.insert(0, str(REPO_ROOT / "apps" / "api"))
 # Item features (§16.12, C-478)
 # --------------------------------------------------------------------------
 def decade_of(year: int | None) -> str | None:
-    if not year:
+    if year in (None, ""):
         return None
-    return f"{(year // 10) * 10}"
+    try:
+        value = int(year)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return f"{(value // 10) * 10}"
 
 
 def runtime_class(minutes: int | None) -> str | None:
     """`short` < 100 min, `medium` < 150, `long` otherwise; films only."""
-    if not minutes:
+    if minutes in (None, ""):
         return None
-    if minutes < 100:
+    try:
+        value = float(minutes)
+    except (TypeError, ValueError):
+        return None
+    if value != value or value <= 0:
+        return None
+    if value < 100:
         return "short"
-    if minutes < 150:
+    if value < 150:
         return "medium"
     return "long"
 
 
-def item_features(record: dict) -> list[str]:
-    """The approved binary feature strings for one catalogue record.
+def _feature_values(value):
+    """Normalise scalar/list JSON values without iterating strings or maps."""
+    from collections.abc import Mapping
+    from dataclasses import is_dataclass
 
-    Every family is optional: a missing value produces no feature, never a
-    placeholder (C-472). Persians are `type:`, `subtype:`, `decade:`,
-    `genre:<key>:<bucket>`, `mood:<key>:<bucket>`, `age:<band>`, `lang:`,
-    `country:`, `runtime:`, `dir:`, `cast:`, `series_flag`.
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes, Mapping)) or is_dataclass(value):
+        return [value]
+    if isinstance(value, (int, float)):
+        return [value]
+    try:
+        return list(value)
+    except TypeError:
+        return [value]
+
+
+def _feature_key(value):
+    """Read a label/person/series key from mappings and record dataclasses."""
+    from collections.abc import Mapping
+    from dataclasses import asdict, is_dataclass
+
+    if is_dataclass(value):
+        value = asdict(value)
+    if isinstance(value, Mapping):
+        value = value.get(
+            "key", value.get("id", value.get("person_id", value.get("target_id")))
+        )
+    if value is None or value == "":
+        return None
+    return str(value)
+
+
+def _feature_label(value) -> dict:
+    from collections.abc import Mapping
+    from dataclasses import asdict, is_dataclass
+
+    if is_dataclass(value):
+        value = asdict(value)
+    if isinstance(value, Mapping):
+        return value
+    return {"key": value}
+
+
+def _feature_people(record: dict, family: str) -> list[str]:
+    """Combine canonical credit lists with Neo4j's role-qualified credits."""
+    if family == "director":
+        primary = record.get("directors")
+        if primary is None:
+            primary = record.get("director_ids")
+        accepted = {"director", "directed"}
+    elif family == "cast":
+        # Canonical importer records retain a legacy combined ``cast`` list.
+        # When role-specific IDs/credits are available, they are authoritative;
+        # otherwise voice actors would be silently billed as actors.
+        if record.get("actor_ids") is not None:
+            primary = record.get("actor_ids")
+        elif record.get("credits"):
+            primary = []
+        else:
+            primary = record.get("cast")
+        accepted = {"actor", "acted_in", "cast"}
+    else:
+        raise ValueError(f"unsupported Stage-1 credit family: {family}")
+
+    values = _feature_values(primary)
+    for credit in _feature_values(record.get("credits")):
+        if not isinstance(credit, dict):
+            continue
+        role = str(credit.get("role") or "").strip().lower()
+        if role in accepted:
+            values.append(credit.get("person_id", credit.get("id", credit.get("key"))))
+    return list(dict.fromkeys(
+        key for key in (_feature_key(value) for value in values) if key
+    ))
+
+
+def item_features(record: dict) -> list[str]:
+    """Return the canonical Stage-1 binary feature strings for a record.
+
+    This is the production encoder shared by registry construction, offline
+    training/validation, and the graph-data adapter.  Audience/editorial genre
+    facets are not model genres.  A missing genre intensity produces
+    ``genre:<key>:present`` (C-513); zero and other non-positive values do not
+    produce a bucket.  Moods never acquire an invented ``:present`` feature.
     """
-    from apps.api.catalog.taxonomy.age import intensity_bucket
+    from collections.abc import Mapping
+    from dataclasses import asdict, is_dataclass
+
+    from apps.api.catalog.taxonomy.age import intensity_bucket, is_missing_intensity
+
+    if is_dataclass(record):
+        record = asdict(record)
+    if not isinstance(record, Mapping):
+        raise TypeError("catalogue records must be mappings or dataclasses")
+    record = dict(record)
 
     features: list[str] = []
-    content_type = record.get("content_type")
+
+    def add(value) -> None:
+        if value not in (None, "") and value not in features:
+            features.append(value)
+
+    content_type = _feature_key(record.get("content_type") or record.get("type"))
     if content_type:
-        features.append(f"type:{content_type}")
-    if record.get("animation_subtype"):
-        features.append(f"subtype:{record['animation_subtype']}")
-    decade = decade_of(record.get("release_year"))
+        add(f"type:{content_type}")
+    subtype = _feature_key(record.get("animation_subtype"))
+    if subtype:
+        add(f"subtype:{subtype}")
+    decade = decade_of(record.get("release_year", record.get("year")))
     if decade:
-        features.append(f"decade:{decade}")
-    for genre in record.get("genres") or []:
+        add(f"decade:{decade}")
+
+    for value in _feature_values(record.get("genres")):
+        genre = _feature_label(value)
+        if genre.get("layer") not in (None, "", "genre", "subgenre"):
+            continue  # audience/editorial facets are not model genres
+        key = _feature_key(genre)
+        if not key:
+            continue
         raw_intensity = genre.get("intensity")
         bucket = intensity_bucket(raw_intensity)
         if bucket:
-            features.append(f"genre:{genre['key']}:{bucket}")
-        elif raw_intensity is None:
-            # C-512 change record: a genre with no intensity is still present
-            # in the graph and must not silently disappear from model input.
-            # An explicit zero remains the approved "no feature" value.
-            features.append(f"genre:{genre['key']}:present")
-    for mood in record.get("moods") or []:
+            add(f"genre:{key}:{bucket}")
+        elif is_missing_intensity(raw_intensity):
+            # C-513 preserves presence without inventing an intensity.  An
+            # explicit numeric zero is assessed absence, not a missing value.
+            add(f"genre:{key}:present")
+
+    for value in _feature_values(record.get("moods")):
+        mood = _feature_label(value)
+        key = _feature_key(mood)
         bucket = intensity_bucket(mood.get("intensity"))
-        if bucket:
-            features.append(f"mood:{mood['key']}:{bucket}")
-    if record.get("age_band"):
-        features.append(f"age:{record['age_band']}")
-    for language in record.get("languages") or []:
-        features.append(f"lang:{language}")
-    for country in record.get("countries") or []:
-        features.append(f"country:{country}")
+        if key and bucket:
+            add(f"mood:{key}:{bucket}")
+
+    age_band = _feature_key(record.get("age_band"))
+    if age_band:
+        add(f"age:{age_band}")
+    for language in _feature_values(record.get("languages")):
+        key = _feature_key(language)
+        if key:
+            add(f"lang:{key}")
+    for country in _feature_values(record.get("countries")):
+        key = _feature_key(country)
+        if key:
+            add(f"country:{key}")
     kind = runtime_class(record.get("runtime_minutes"))
     if kind:
-        features.append(f"runtime:{kind}")
-    for person_id in (record.get("directors") or [])[:1]:
-        features.append(f"dir:{person_id}")
-    for person_id in (record.get("cast") or [])[:3]:
-        features.append(f"cast:{person_id}")
-    if record.get("series_id"):
-        features.append("series_flag")
+        add(f"runtime:{kind}")
+
+    # C-478 names director/cast identities, not a separate voice-actor
+    # LightFM family.  Voice actors remain available to the approved
+    # VOICE_ACTED_IN LightGCN relation through graph_data/train_stage2.
+    for person_id in _feature_people(record, "director"):
+        add(f"dir:{person_id}")
+    for person_id in _feature_people(record, "cast")[:3]:
+        add(f"cast:{person_id}")
+
+    # C-478 approves the boolean series_flag, not a second series identity
+    # feature.  Keep the target itself in the graph as IN_SERIES instead.
+    series_values = _feature_values(record.get("series_id"))
+    if not series_values:
+        series_values = _feature_values(record.get("series"))
+    for relation in _feature_values(record.get("relations")):
+        if isinstance(relation, dict) and str(
+            relation.get("relation") or ""
+        ).lower() in {"part_of_series", "in_series", "series"}:
+            series_values.append(relation.get("target_id", relation.get("id")))
+    has_series = any(_feature_key(value) for value in series_values)
+    if has_series:
+        add("series_flag")
     return features
 
 
@@ -125,19 +283,28 @@ def build_index(catalogue: list[dict], max_directors: int = 5_000,
     that the model could fit perfectly.
     """
     from collections import Counter
+    from collections.abc import Mapping
+    from dataclasses import asdict, is_dataclass
+
+    records = []
+    for record in catalogue:
+        if is_dataclass(record):
+            record = asdict(record)
+        if not isinstance(record, Mapping):
+            raise TypeError("catalogue records must be mappings or dataclasses")
+        records.append(dict(record))
+    catalogue = records
 
     director_counts: Counter[str] = Counter()
     cast_counts: Counter[str] = Counter()
     for record in catalogue:
-        for person_id in record.get("directors") or []:
-            director_counts[person_id] += 1
-        for person_id in (record.get("cast") or [])[:3]:
-            cast_counts[person_id] += 1
+        director_counts.update(_feature_people(record, "director"))
+        cast_counts.update(_feature_people(record, "cast")[:3])
 
     directors = {key for key, _ in director_counts.most_common(max_directors)}
     cast = {key for key, _ in cast_counts.most_common(max_cast)}
 
-    order = [record["id"] for record in catalogue]
+    order = [_feature_key(record.get("id")) for record in catalogue]
     index: dict[str, list[int]] = {}
     for position, record in enumerate(catalogue):
         for feature in item_features(record):
@@ -238,13 +405,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"age_user:{bucket}": position
                 for position, bucket in enumerate(USER_AGE_BUCKETS)
             },
-            "loss": "logistic",
-            "no_components": 64,
-            "learning_rate": 0.05,
-            "user_alpha": 1e-6,
-            "item_alpha": 1e-6,
-            "user_identity_features": True,
-            "item_identity_features": True,
+            **STAGE1_DEFAULTS,
+            "random_state": default_train_seed(),
         },
         "stage2": None,          # filled by train_stage2.py when it runs
         "notes": "registry written by scripts/build_models.py",

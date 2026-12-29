@@ -36,7 +36,7 @@ from .mood_features import average_moods, title_moods
 logger = logging.getLogger("bbchi")
 
 #: Engagement events that count as positive evidence for genre overlap.
-POSITIVE_EVENTS = ("WATCH_STARTED", "COMPLETED", "SAVED", "LIKED")
+POSITIVE_EVENTS = ("CLICKED", "WATCH_STARTED", "COMPLETED", "SAVED", "LIKED")
 NEGATIVE_EVENTS = ("DISLIKED", "SKIPPED")
 RATING_POSITIVE = 6          # §16.7: value ≥ 6 is a positive example
 RATING_NEGATIVE = 4          # value ≤ 4 is a negative example
@@ -55,9 +55,9 @@ class UserTaste:
 _TASTE_QUERY = """
 MATCH (u:User {id: $user_id})
 OPTIONAL MATCH (u)-[:SUBMITTED]->(r:Rating)-[:FOR]->(rt:Title)
-WITH u, collect({title: rt, value: r.value}) AS ratings
+WITH u, collect({title: rt, value: r.value,
+                 superseded: r.superseded_at_utc}) AS ratings
 OPTIONAL MATCH (u)-[:PERFORMED]->(e:InteractionEvent)-[:ABOUT]->(et:Title)
-WHERE e.event_type IN $events
 RETURN ratings, collect({title: et, event: e.event_type}) AS events
 """
 
@@ -96,7 +96,6 @@ def build_taste(user_id: str, graph_module=None) -> UserTaste:
             record = session.run(
                 _TASTE_QUERY,
                 user_id=str(user_id),
-                events=list(POSITIVE_EVENTS) + list(NEGATIVE_EVENTS),
             ).single()
             if record is None:
                 return UserTaste()
@@ -104,6 +103,11 @@ def build_taste(user_id: str, graph_module=None) -> UserTaste:
             positive: dict[str, None] = {}
             negative: dict[str, None] = {}
             for row in record["ratings"] or []:
+                # Rating history is audit data, not current preference.  Keep
+                # the query's OPTIONAL MATCH from dropping users with no
+                # ratings, then apply the current-rating rule explicitly.
+                if row.get("superseded") is not None:
+                    continue
                 title_id = _node_id(row.get("title"))
                 value = row.get("value")
                 if title_id is None or value is None:
@@ -116,8 +120,8 @@ def build_taste(user_id: str, graph_module=None) -> UserTaste:
             for row in record["events"] or []:
                 title_id = _node_id(row.get("title"))
                 kind = row.get("event")
-                if title_id is None or kind is None:
-                    continue
+                if title_id is None or kind not in POSITIVE_EVENTS + NEGATIVE_EVENTS:
+                    continue  # SHOWN is exposure history, not taste evidence
                 if kind in NEGATIVE_EVENTS:
                     negative[title_id] = None
                 else:
