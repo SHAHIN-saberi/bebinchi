@@ -343,6 +343,40 @@ default user.
 
 ---
 
+## Parallel ranker validation (package 2)
+
+The bundle-2 validation-only script never reads `test_final`:
+
+```bash
+PYTHONPATH=. BBCHI_SECRET_KEY=test-only BBCHI_NEO4J_PASSWORD=test-only \
+python scripts/validate_ranker.py \
+  --interactions data/derived/interactions.csv \
+  --catalogue data/derived/catalogue.json \
+  --scores /path/to/fitted-scores.json \
+  --split-seed 42 \
+  --output /tmp/bbchi-rank-validation.json
+```
+
+`--scores` accepts `{"gcn": {user: {title: score}}, "ml": {user: {title: score}}}`.
+Use the same `--split-seed` for training and validation; if omitted here, the
+script falls back to `--seed` for backward compatibility. Omitting `--scores`
+uses a deterministic fixture and is labelled
+`not_model_acceptance`; it cannot be used as quality evidence. Results are
+written to the JSON artifact and stdout.
+
+The 100-user latency diagnostic is separate from quality validation and uses
+synthetic scores/content only:
+
+```bash
+PYTHONPATH=. python scripts/benchmark_ranking.py \
+  --users 100 --catalogue-size 320 --ranker hist_gbdt \
+  --output /tmp/bbchi-latency.json
+```
+
+It reports p50/p95 in milliseconds and `test_final_evaluated=false`. No hosted
+deployment or new dependency is required. See `docs/evaluation.md` for the
+current smoke-result provenance and limits.
+
 ## 2. Everyday commands
 
 ```bash

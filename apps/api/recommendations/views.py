@@ -166,7 +166,7 @@ class RecommendationView(APIView):
                 {
                     "title_id": item.title_id,
                     "position": offset + index,
-                    "reason_codes": item.reason_codes,
+                    "reason_codes": list(dict.fromkeys(item.reason_codes or []))[:3],
                     "score_bucket": self._bucket(item.score),
                 }
                 for index, item in enumerate(window)

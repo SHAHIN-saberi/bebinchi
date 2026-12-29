@@ -28,6 +28,7 @@ from .snapshot import (
     age_gate,
     recent_title_ids,
 )
+from .explain import explain_recommendations  # re-exported public helper
 
 logger = logging.getLogger("bbchi")
 
@@ -44,6 +45,14 @@ def _reason_codes(genres: list[str], moods: list[str]) -> list[str]:
     """Stable codes: `genre:<key>` and `mood:<key>`, capped at three."""
     codes = [f"genre:{key}" for key in genres] + [f"mood:{key}" for key in moods]
     return codes[:MAX_REASON_CODES]
+
+
+def _candidate_reason_codes(candidate) -> list[str]:
+    """Use two-hop codes when available, capped by the wire contract."""
+    codes = getattr(candidate, "reason_codes", None)
+    if codes:
+        return list(dict.fromkeys(str(code) for code in codes))[:MAX_REASON_CODES]
+    return _reason_codes(candidate.genre_keys, candidate.mood_keys)
 
 
 def _catalogue_records():
@@ -144,7 +153,7 @@ def build_for_user(user) -> tuple[list[RecommendationItem], str, str | None]:
         RecommendationItem(
             title_id=item.title_id,
             score=item.probability,
-            reason_codes=_reason_codes(item.genre_keys, item.mood_keys),
+            reason_codes=_candidate_reason_codes(item),
             # `Candidate` carries `rank` (the stage-1 position); the response
             # model calls it `stage1_rank`. Reading `item.stage1_rank` raised
             # AttributeError on every request that reached the cascade path —

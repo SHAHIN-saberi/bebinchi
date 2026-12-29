@@ -82,6 +82,17 @@ def test_dataset_uses_graph_affinity_and_top_pool_negatives():
     assert set(labels) == {0, 1}
 
 
+def test_graph_training_signature_accepts_legacy_negative_history_omission():
+    class LegacyGraph:
+        def affinity(self, user_id, title_ids, history=None):
+            return [float(len(history)) for _title in title_ids]
+
+    values = train_stage2._graph_affinity_with_optional_negatives(
+        LegacyGraph(), "u", ["a", "b"], {"p"}, {"n"}
+    )
+    assert values == [1.0, 1.0]
+
+
 def test_graph_edges_require_non_null_intensity_but_keep_zero():
     catalogue = [
         {

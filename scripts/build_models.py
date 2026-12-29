@@ -11,7 +11,7 @@ file on each request (`apps/api/ml/inference.py`).
 Artefact layout, all under `models/`:
 
     stage1.pkl        the fitted stage-1 model
-    stage2.pkl        the four-feature logistic head (optional)
+    stage2.pkl        legacy four-feature head and/or ten-feature ranker (optional)
     registry.json     model_version, paths, catalogue order, item-feature index
 
 `registry.json` is what makes the deployment's state readable with one `cat`:

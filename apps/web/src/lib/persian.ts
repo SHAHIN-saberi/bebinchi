@@ -40,6 +40,12 @@ const REASON_LABELS: Record<string, string> = {
   playful: "بازیگوش",
   dreamlike: "رؤیاگون",
   visceral: "تکان‌دهنده",
+  shared_director: "کارگردان مشترک با علاقه‌مندی‌های شما",
+  shared_actor: "بازیگر مشترک با علاقه‌مندی‌های شما",
+  shared_voice_actor: "صداپیشهٔ مشترک با علاقه‌مندی‌های شما",
+  shared_series: "همان مجموعه با یکی از آثار مثبت شما",
+  shared_genre: "ژانر مشترک با علاقه‌مندی‌های شما",
+  shared_mood: "حال‌وهوای مشترک با علاقه‌مندی‌های شما",
 };
 
 const GENRE_LABELS: Record<string, string> = {
@@ -66,6 +72,16 @@ const GENRE_LABELS: Record<string, string> = {
 
 export function reasonLabel(code: string): string | null {
   const [kind, key] = code.split(":");
+  if (kind === "shared_genre" && key !== undefined) {
+    const genre = GENRE_LABELS[key];
+    const label = REASON_LABELS.shared_genre ?? null;
+    return genre && label ? `${label}: ${genre}` : label;
+  }
+  if (kind === "shared_mood" && key !== undefined) {
+    const mood = REASON_LABELS[key];
+    const label = REASON_LABELS.shared_mood ?? null;
+    return mood && label ? `${label}: ${mood}` : label;
+  }
   if (kind === "genre" && key !== undefined) return GENRE_LABELS[key] ?? null;
   if (kind === "mood" && key !== undefined) return REASON_LABELS[key] ?? null;
   return REASON_LABELS[code] ?? null;

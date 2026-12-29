@@ -94,9 +94,15 @@ class MonotoneLogisticHead:
     weights and intercept.
     """
 
-    def __init__(self, l2: float = 1e-2, min_signal_weight: float = 0.05) -> None:
+    def __init__(
+        self,
+        l2: float = 1e-2,
+        min_signal_weight: float = 0.05,
+        monotonic_cst=None,
+    ) -> None:
         self.l2 = l2
         self.min_signal_weight = min_signal_weight
+        self.monotonic_cst = tuple(monotonic_cst) if monotonic_cst is not None else None
         self.coef_ = None
         self.intercept_ = None
 
@@ -123,7 +129,31 @@ class MonotoneLogisticHead:
             grad_b = float(np.sum(diff))
             return float(loss), np.concatenate([grad_w, [grad_b]])
 
-        bounds = [(self.min_signal_weight, 15.0) if i < 2 else (0.0, 15.0) for i in range(n_features)]
+        if self.monotonic_cst is not None:
+            if len(self.monotonic_cst) != n_features:
+                raise ValueError("monotonic_cst must align with feature columns")
+            bounds = []
+            for index, constraint in enumerate(self.monotonic_cst):
+                if constraint == 1:
+                    lower = self.min_signal_weight if index < 2 else 0.0
+                    bounds.append((lower, 15.0))
+                elif constraint == -1:
+                    bounds.append((-15.0, 0.0))
+                elif constraint == 0:
+                    bounds.append((-15.0, 15.0))
+                else:
+                    raise ValueError("monotonic constraints must be -1, 0 or +1")
+        elif n_features == 10:
+            # The parallel ranker's four retrieval signals are non-decreasing;
+            # the six content/history signals remain unconstrained.
+            bounds = [
+                (self.min_signal_weight if index < 2 else 0.0, 15.0)
+                if index < 4 else (-15.0, 15.0)
+                for index in range(n_features)
+            ]
+        else:
+            # Preserve the original four-feature monotone-head contract.
+            bounds = [(self.min_signal_weight, 15.0) if i < 2 else (0.0, 15.0) for i in range(n_features)]
         bounds.append((-15.0, 15.0))
         res = minimize(loss_and_grad, init, jac=True, method="L-BFGS-B", bounds=bounds)
         self.coef_ = res.x[:n_features].reshape(1, n_features)
@@ -137,3 +167,50 @@ class MonotoneLogisticHead:
         logits = np.clip(X_arr @ self.coef_[0] + self.intercept_[0], -40.0, 40.0)
         p1 = 1.0 / (1.0 + np.exp(-logits))
         return np.column_stack([1.0 - p1, p1])
+
+
+# The parallel ranker lives in a dependency-light module so it can be used by
+# offline CLIs without configuring Django.  Re-export its public contract here
+# as well: existing Stage-2 callers and new ranker tests share one import path.
+from .ranking import (  # noqa: E402
+    DEFAULT_LAMBDA_REL,
+    MMR_POOL_SIZE,
+    MONOTONIC_CST,
+    MONOTONIC_CONSTRAINTS,
+    RANKER_FEATURES,
+    RANKER_FEATURE_NAMES,
+    build_ranker_features,
+    compute_ranker_features,
+    extract_ranker_features,
+    content_similarity_matrix,
+    cosine_similarity,
+    creator_overlap,
+    decade_match,
+    fit_rankers,
+    fit_ranker_models,
+    HistGBDRanker,
+    LinearRanker,
+    gcn_rank_recip,
+    ild_at_10,
+    intra_list_diversity_at_10,
+    jaccard as ranking_jaccard,
+    log_popularity,
+    make_hist_gbdt_ranker,
+    make_linear_ranker,
+    ml_rank_recip,
+    merge_and_normalise_candidate_pools,
+    merge_and_normalize_candidate_pools,
+    merge_candidate_pools,
+    merge_parallel_candidates,
+    mmr_rerank,
+    mmr_sweep,
+    mood_alignment as ranking_mood_alignment,
+    normalise_candidate_scores,
+    normalise_scores,
+    normalize_scores,
+    normalized_log_popularity,
+    normalised_log_popularity,
+    rank_reciprocal,
+    rerank_with_ranker,
+    user_history_len,
+)
