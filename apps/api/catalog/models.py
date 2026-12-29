@@ -71,6 +71,10 @@ class TitleRecord:
     advisories: list[AdvisoryLink] = field(default_factory=list)
     credits: list[Credit] = field(default_factory=list)
     relations: list[RelationLink] = field(default_factory=list)
+    # Controlled-vocabulary keys used by the approved Stage-1 lang:/country:
+    # features.  They are internal read-model data, not new API response fields.
+    languages: list[str] = field(default_factory=list)
+    countries: list[str] = field(default_factory=list)
 
     @property
     def display_title(self) -> str:
@@ -124,4 +128,6 @@ def record_from_node(row: dict) -> TitleRecord:
         advisories=[AdvisoryLink(**item) for item in row.get("advisories") or []],
         credits=[Credit(**item) for item in row.get("credits") or []],
         relations=[RelationLink(**item) for item in row.get("relations") or []],
+        languages=[str(item) for item in row.get("languages") or [] if item],
+        countries=[str(item) for item in row.get("countries") or [] if item],
     )

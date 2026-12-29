@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from scipy import sparse
 
 from apps.api.ml.mood_features import title_moods
@@ -81,11 +82,28 @@ def test_dataset_uses_graph_affinity_and_top_pool_negatives():
     assert set(labels) == {0, 1}
 
 
-def test_graph_edges_include_presence_only_genres_and_moods():
+def test_graph_training_signature_accepts_legacy_negative_history_omission():
+    class LegacyGraph:
+        def affinity(self, user_id, title_ids, history=None):
+            return [float(len(history)) for _title in title_ids]
+
+    values = train_stage2._graph_affinity_with_optional_negatives(
+        LegacyGraph(), "u", ["a", "b"], {"p"}, {"n"}
+    )
+    assert values == [1.0, 1.0]
+
+
+def test_graph_edges_require_non_null_intensity_but_keep_zero():
     catalogue = [
         {
             "id": "t1",
-            "genres": [{"key": "drama", "intensity": None}],
+            "content_type": "film",
+            "release_year": 2013,
+            "genres": [
+                {"key": "drama", "intensity": None},
+                {"key": "comedy", "intensity": 0},
+                {"key": "children", "intensity": 4, "layer": "audience"},
+            ],
             "moods": [{"key": "dark", "intensity": None}],
             "age_band": "12+",
         }
@@ -95,6 +113,57 @@ def test_graph_edges_include_presence_only_genres_and_moods():
         [("u1", "t1", 1.0)],
         catalogue,
     )
-    assert ("t1", "HAS_GENRE", "drama", 1.0) in edges
-    assert ("t1", "HAS_MOOD", "dark", 1.0) in edges
+    assert ("t1", "HAS_GENRE", "drama", 1.0) not in edges
+    assert ("t1", "HAS_MOOD", "dark", 1.0) not in edges
+    # Zero is a real, non-null graph annotation even though it has no bucket.
+    assert ("t1", "HAS_GENRE", "comedy", 1.0) in edges
+    assert not any(edge[2] == "children" for edge in edges)
     assert ("t1", "HAS_AGE", "12+", 1.0) in edges
+    assert not any(edge[1] in {"HAS_TYPE", "HAS_DECADE"} for edge in edges)
+
+
+def test_graph_rejects_unapproved_stage1_only_relations():
+    for relation in ("HAS_TYPE", "HAS_DECADE"):
+        with pytest.raises(ValueError, match="unsupported relation"):
+            build_graph(
+                ["u"], ["t"], [("t", relation, "film", 1.0)]
+            )
+
+
+def test_registry_only_present_features_do_not_create_graph_edges():
+    registry = {
+        "catalogue": ["t1"],
+        "stage1": {"item_features": {
+            "genre:drama:present": [0], "mood:dark:present": [0],
+            "genre:comedy:low": [0],
+        }},
+    }
+    edges = train_stage2.graph_edges(registry, [], [])
+    assert ("t1", "HAS_GENRE", "drama", 1.0) not in edges
+    assert ("t1", "HAS_MOOD", "dark", 1.0) not in edges
+    assert ("t1", "HAS_GENRE", "comedy", 1.0) in edges
+
+
+def test_validation_pairs_are_masked_from_cascade_negative_pool(monkeypatch):
+    monkeypatch.setattr(train_stage2, "POOL_SIZE", 6)
+    catalogue = [f"i{index}" for index in range(6)]
+    registry = {
+        "catalogue": catalogue,
+        "stage1": {"item_features": {"type:film": list(range(6))}, "user_features": {}},
+    }
+    interactions = [
+        ("u1", "i0", 1.0), ("u1", "i1", -1.0),
+        ("u2", "i2", 1.0), ("u2", "i3", 1.0),
+    ]
+    edges = [(user, "INTERACTED", title, 1.0)
+             for user, title, weight in interactions if weight > 0]
+    graph = build_graph(["u1", "u2"], catalogue, edges)
+    graph_model = LightGCN(graph, dimensions=4, epochs=1, seed=3).fit()
+    metadata = {}
+    _rows, _labels = train_stage2.build_dataset(
+        registry, interactions, FakeBundle(["u1", "u2"]),
+        graph_model=graph_model, metadata=metadata,
+        excluded_interactions=[("u1", "i4")],
+    )
+    assert metadata["stage1_pool_sizes"] == [3, 4]
+    assert metadata["excluded_validation_counts"] == [1, 0]

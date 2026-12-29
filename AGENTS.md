@@ -143,8 +143,8 @@ F-01's chronology caveat is **superseded by C-502**: the project date is 2026-12
 | OPEN-013 | CLOSED — C-476 | Do not assume exposure IDs, position indexing, time representation, or graph direction. |
 | OPEN-014 | CLOSED — C-477/478 | Do not infer LightFM feature matrices, rating thresholds, missing-value behavior, loss, sampling, or training parameters. |
 | OPEN-015 | CLOSED — C-479 | Do not choose graph relations, architecture, loss, dimensions, or training settings for the custom model. |
-| OPEN-016 | CLOSED — C-480/481 | Do not assume candidate-pool size, score conversion, cursor, stable ordering, replenishment, or exhaustion contract. |
-| OPEN-017 | CLOSED — C-482–484 | Do not add screens, controls, explanations, copy, or error-state behavior beyond approved flows. |
+| OPEN-016 | CLOSED — C-480/481; bundle-2 implementation under the C-507-approved architecture | Preserve cursor, stable ordering, replenishment, and exhaustion contracts; use the explicitly approved parallel pool/ranker only for new artifacts. C-514 is only a draft tracking label, and C-380 remains unresolved. |
+| OPEN-017 | CLOSED — C-482–484; bundle-2 two-hop explanation implementation | Do not add screens, controls, copy, or error-state behavior beyond approved flows; use only the bundle's stable two-hop reason codes and existing Persian labels. This does not resolve C-380 or authorize publication. |
 | OPEN-018 | CLOSED — C-485–487 | Do not claim recommendation quality or set metrics, splits, baselines, user-study scope, or success thresholds by assumption. |
 | OPEN-019 | CLOSED — C-488 | Obtain the rubric/template and preserve the approved university proposal form unless explicitly authorized to edit it. |
 | OPEN-020 | CLOSED — C-489 | Treat all phase dates and durations as proposals until the user and supervisor confirm availability and milestones. |

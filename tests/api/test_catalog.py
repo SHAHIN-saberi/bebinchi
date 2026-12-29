@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from apps.api.catalog import repository
+
 pytestmark = pytest.mark.django_db
 
 
@@ -175,6 +177,64 @@ def test_unknown_title_id_is_404_with_detail(api, graph):
     response = api.get("/api/titles/00000000-0000-4000-8000-000000000000/")
     assert response.status_code == 404
     assert response.json() == {"detail": "موردی پیدا نشد."}
+
+
+def test_batch_title_read_preserves_recommendation_feature_fields(monkeypatch):
+    captured = {}
+    row = {
+        "id": "t1", "title_original": "Title", "content_type": "film",
+        "genres": [{"key": "drama", "layer": "genre", "intensity": None}],
+        "moods": [{"key": "warm", "intensity": 4}],
+        "credits": [{"person_id": "p1", "name": "Director", "role": "director"}],
+        "relations": [{"relation": "part_of_series", "target_id": "s1", "target_title": "Series"}],
+        "advisories": [{"key": "violence", "presence": "present", "severity": 2}],
+        "languages": ["fa"], "countries": ["IR"],
+    }
+
+    def fake_run(query, **params):
+        captured["query"] = query
+        captured["params"] = params
+        return [row]
+
+    monkeypatch.setattr(repository, "_run", fake_run)
+    records = repository.titles_by_ids(["t1"])
+    record = records["t1"]
+    assert record.moods[0].intensity == 4
+    assert record.credits[0].role == "director"
+    assert record.relations[0].target_id == "s1"
+    assert record.advisories[0].presence == "present"
+    assert record.advisories[0].severity == 2
+    assert record.languages == ["fa"] and record.countries == ["IR"]
+    for fragment in ("HAS_MOOD", "HAS_ADVISORY", "VOICE_ACTED_IN", "IN_LANGUAGE", "FROM_COUNTRY"):
+        assert fragment in captured["query"]
+    assert captured["params"] == {"ids": ["t1"]}
+
+
+def test_detail_title_read_preserves_the_complete_internal_projection(monkeypatch):
+    captured = {}
+    row = {
+        "id": "t1", "title_original": "Title", "content_type": "film",
+        "genres": [], "moods": [],
+        "advisories": [{"key": "violence", "presence": "present", "severity": 2}],
+        "credits": [], "relations": [], "languages": ["fa"], "countries": ["IR"],
+    }
+
+    def fake_run(query, **params):
+        captured["query"] = query
+        captured["params"] = params
+        return [row]
+
+    monkeypatch.setattr(repository, "_run", fake_run)
+    record = repository.get_title("t1")
+    assert record.advisories[0].key == "violence"
+    assert record.languages == ["fa"] and record.countries == ["IR"]
+    query = captured["query"]
+    for fragment in ("HAS_ADVISORY", "IN_LANGUAGE", "FROM_COUNTRY"):
+        assert fragment in query
+    # Each OPTIONAL MATCH must carry every previously collected collection
+    # forward; dropping one silently removes features from the read model.
+    assert "WITH t, genres, moods, advisories, credits, relations, languages," in query
+    assert captured["params"] == {"title_id": "t1"}
 
 
 def test_poster_endpoint_serves_cached_local_poster_and_404_when_missing(api, graph, tmp_path, settings):

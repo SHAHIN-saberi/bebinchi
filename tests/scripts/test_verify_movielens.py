@@ -74,6 +74,16 @@ def test_bad_csv_is_rejected_without_installing_any_required_files(verifier, tmp
     assert not list(destination.glob("*.csv")) if destination.exists() else True
 
 
+def test_non_half_star_rating_is_rejected(verifier, tmp_path: Path) -> None:
+    source = tmp_path / "bad-rating"
+    write_csvs(source)
+    (source / "ratings.csv").write_text(
+        "userId,movieId,rating,timestamp\n1,2,4.25,1\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="half-star"):
+        verifier._copy_and_verify(source, tmp_path / "installed")
+
+
 def test_bad_zip_crc_or_missing_files_fails_closed(verifier, tmp_path: Path) -> None:
     archive = tmp_path / "incomplete.zip"
     with zipfile.ZipFile(archive, "w") as zf:

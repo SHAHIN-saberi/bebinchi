@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 from django.core.cache import cache
 
 from apps.api.ml.inference import Candidate
 from apps.api.recommendations import service, snapshot
+from apps.api.recommendations.views import RecommendationView
 
 pytestmark = pytest.mark.django_db
 
@@ -96,6 +98,16 @@ def test_item_shape_is_exactly_the_approved_one(member, engine):
     item = api.get("/api/recommendations/").json()["results"][0]
     assert set(item) == {"title_id", "position", "reason_codes", "score_bucket"}
     assert item["score_bucket"] in {"high", "medium", "low"}
+
+
+def test_payload_guards_missing_reason_codes():
+    view = RecommendationView()
+    snapshot_stub = SimpleNamespace(id="snapshot-1", model_version="test-1")
+    item = SimpleNamespace(title_id="title-1", reason_codes=None, score=0.5)
+
+    payload = view._payload(snapshot_stub, [item], 0, False, None)
+
+    assert payload["results"][0]["reason_codes"] == []
 
 
 def test_cursor_pages_through_the_same_snapshot_without_repeats(member, engine):

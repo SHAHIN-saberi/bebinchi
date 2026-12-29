@@ -52,6 +52,27 @@ class Candidate:
     # Stage-1 feature strings.  Missing/unassessed intensities are omitted,
     # never replaced with an invented neutral value.
     moods: dict[str, int] = field(default_factory=dict)
+    # Parallel retrieval adds a second raw score/rank stream.  The original
+    # ``stage1_score`` and ``rank`` fields remain populated for web and legacy
+    # callers; the explicit fields prevent LightFM and LightGCN values from
+    # being confused with one another.
+    gcn_score: float | None = None
+    ml_score: float | None = None
+    rank_gcn: int | None = None
+    rank_ml: int | None = None
+    gcn_rank: int | None = None
+    ml_rank: int | None = None
+    gcn_score_norm: float | None = None
+    ml_score_norm: float | None = None
+    # Internal content fields used by the ten-feature ranker, MMR and the
+    # two-hop explanation reader.  They are not additional HTTP response
+    # fields and never alter the approved wire shape.
+    release_year: int | None = None
+    content_type: str | None = None
+    creator_ids: tuple[str, ...] = ()
+    series_ids: tuple[str, ...] = ()
+    interaction_count: int = 0
+    reason_codes: list[str] | None = None
 
 
 class Engine:

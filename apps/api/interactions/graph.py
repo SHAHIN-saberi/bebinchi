@@ -290,23 +290,25 @@ def current_rating(user_id: str, title_id: str) -> int | None:
 
 
 def engagement_title_ids(user_id: str) -> set[str]:
-    """Titles the user rated/liked/disliked/saved/completed/watched.
+    """Titles with a current rating or an approved engagement event.
 
     Used by the snapshot builder for exclusion: a title the user has already
-    engaged with is never recommended again (§16.10).
+    engaged with is never recommended again (§16.10).  Superseded rating nodes
+    remain audit history, but are not treated as the user's current rating.
     """
     # Keep the two optional patterns in separate queries.  A single OPTIONAL
     # MATCH followed by `WHERE e.event_type IN ...` removes the whole row when
     # the user has ratings but no behavioural events, incorrectly returning an
     # empty exclusion set.
     rated_query = """
-        MATCH (u:User {id: $user_id})-[:SUBMITTED]->(:Rating)-[:FOR]->(t:Title)
+        MATCH (u:User {id: $user_id})-[:SUBMITTED]->(r:Rating)-[:FOR]->(t:Title)
+        WHERE r.superseded_at_utc IS NULL
         RETURN collect(DISTINCT t.id) AS ids
     """
     engaged_query = """
         MATCH (u:User {id: $user_id})-[:PERFORMED]->(e:InteractionEvent)-[:ABOUT]->(t:Title)
         WHERE e.event_type IN
-              ['WATCH_STARTED', 'COMPLETED', 'SAVED', 'LIKED', 'DISLIKED']
+              ['CLICKED', 'WATCH_STARTED', 'COMPLETED', 'SAVED', 'LIKED', 'DISLIKED', 'SKIPPED']
         RETURN collect(DISTINCT t.id) AS ids
     """
     try:
@@ -323,17 +325,17 @@ def positive_preference_title_ids(user_id: str) -> set[str]:
     """Titles the user positively rated (>=6) or engaged with, minus disliked/skipped ones."""
     pos_rated = """
         MATCH (u:User {id: $user_id})-[:SUBMITTED]->(r:Rating)-[:FOR]->(t:Title)
-        WHERE r.value >= 6
+        WHERE r.superseded_at_utc IS NULL AND r.value >= 6
         RETURN collect(DISTINCT t.id) AS ids
     """
     neg_rated = """
         MATCH (u:User {id: $user_id})-[:SUBMITTED]->(r:Rating)-[:FOR]->(t:Title)
-        WHERE r.value <= 4
+        WHERE r.superseded_at_utc IS NULL AND r.value <= 4
         RETURN collect(DISTINCT t.id) AS ids
     """
     pos_events = """
         MATCH (u:User {id: $user_id})-[:PERFORMED]->(e:InteractionEvent)-[:ABOUT]->(t:Title)
-        WHERE e.event_type IN ['WATCH_STARTED', 'COMPLETED', 'SAVED', 'LIKED']
+        WHERE e.event_type IN ['CLICKED', 'WATCH_STARTED', 'COMPLETED', 'SAVED', 'LIKED']
         RETURN collect(DISTINCT t.id) AS ids
     """
     neg_events = """
@@ -352,6 +354,38 @@ def positive_preference_title_ids(user_id: str) -> set[str]:
     positive = set((pr["ids"] if pr else []) + (pe["ids"] if pe else []))
     negative = set((nr["ids"] if nr else []) + (ne["ids"] if ne else []))
     return {item for item in (positive - negative) if item}
+
+
+def negative_preference_title_ids(user_id: str) -> set[str]:
+    """Titles carrying an explicit negative preference for live fold-in.
+
+    This is deliberately separate from :func:`positive_preference_title_ids`:
+    a title with conflicting events remains visible to the runtime so it can
+    apply the configured negative-vector penalty instead of silently treating
+    the title as positive history.
+    """
+    neg_rated = """
+        MATCH (u:User {id: $user_id})-[:SUBMITTED]->(r:Rating)-[:FOR]->(t:Title)
+        WHERE r.superseded_at_utc IS NULL AND r.value <= 4
+        RETURN collect(DISTINCT t.id) AS ids
+    """
+    neg_events = """
+        MATCH (u:User {id: $user_id})-[:PERFORMED]->(e:InteractionEvent)-[:ABOUT]->(t:Title)
+        WHERE e.event_type IN ['DISLIKED', 'SKIPPED']
+        RETURN collect(DISTINCT t.id) AS ids
+    """
+    try:
+        with _driver_session() as session:
+            rated = session.run(neg_rated, user_id=str(user_id)).single()
+            events = session.run(neg_events, user_id=str(user_id)).single()
+    except Exception as exc:  # pragma: no cover - depends on deployment graph
+        raise GraphUnavailable(str(exc)) from exc
+    ids = (rated["ids"] if rated else []) + (events["ids"] if events else [])
+    return {item for item in ids if item}
+
+
+# A concise alias for offline/runtime callers.
+negative_history_title_ids = negative_preference_title_ids
 
 
 def has_interaction_history(user_id: str) -> bool:

@@ -206,6 +206,71 @@ def test_cli_does_not_turn_a_failed_model_into_zero_metrics(tmp_path: Path, monk
     assert '"lightgcn": null' in report
 
 
+def test_evaluation_lightfm_uses_the_shared_signed_label_conversion(monkeypatch):
+    import sys
+    import types
+
+    import numpy as np
+    from scipy import sparse
+
+    from scripts.evaluate import Event, LightFMModel
+
+    class FakeDataset:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def fit(self, **kwargs):
+            return None
+
+        def build_interactions(self, rows):
+            columns = [row[1] for row in rows]
+            coordinates = ([0] * len(rows), columns)
+            matrix = sparse.coo_matrix(
+                ([1.0] * len(rows), coordinates), shape=(1, 2)
+            )
+            weights = sparse.coo_matrix(
+                ([row[2] for row in rows], coordinates), shape=(1, 2)
+            )
+            return matrix, weights
+
+        def build_user_features(self, rows, normalize=False):
+            return sparse.csr_matrix(np.ones((1, 1)))
+
+        def build_item_features(self, rows, normalize=False):
+            return sparse.csr_matrix(np.ones((2, 1)))
+
+    class FakeLightFM:
+        def __init__(self, loss, **kwargs):
+            self.loss = loss
+            self.fit_calls = []
+
+        def fit(self, matrix, **kwargs):
+            self.fit_calls.append((matrix, kwargs))
+            return self
+
+        def get_item_representations(self, features):
+            return np.zeros(2), np.eye(2)
+
+    lightfm_module = types.ModuleType("lightfm")
+    lightfm_module.LightFM = FakeLightFM
+    data_module = types.ModuleType("lightfm.data")
+    data_module.Dataset = FakeDataset
+    monkeypatch.setitem(sys.modules, "lightfm", lightfm_module)
+    monkeypatch.setitem(sys.modules, "lightfm.data", data_module)
+
+    model = LightFMModel(
+        [
+            Event("u", "i0", 2.0, "2026-01-01T00:00:00Z"),
+            Event("u", "i1", -3.0, "2026-01-02T00:00:00Z"),
+        ],
+        [{"id": "i0"}, {"id": "i1"}],
+        epochs=1,
+    )
+    fitted, kwargs = model.model.fit_calls[0]
+    assert set(fitted.data) == {-1.0, 1.0}
+    assert set(kwargs["sample_weight"].data) == {2.0, 3.0}
+
+
 def test_disallowed_training_source_is_rejected(tmp_path: Path):
     path = tmp_path / "interactions.csv"
     with path.open("w", newline="", encoding="utf-8") as handle:

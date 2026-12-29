@@ -245,6 +245,31 @@ def test_taste_is_empty_without_any_positive_signal():
     assert taste.genres == [] and taste.moods == {}
 
 
+def test_taste_uses_current_ratings_and_clicked_but_not_shown_or_superseded():
+    record = {
+        "ratings": [
+            {"title": node("current"), "value": 9},
+            {"title": node("old"), "value": 10, "superseded": "2026-01-01"},
+        ],
+        "events": [
+            {"title": node("clicked"), "event": "CLICKED"},
+            {"title": node("shown"), "event": "SHOWN"},
+        ],
+    }
+    session = FakeSession(
+        record,
+        genres=[
+            {"title_id": "current", "genre": "drama"},
+            {"title_id": "old", "genre": "comedy"},
+            {"title_id": "clicked", "genre": "crime"},
+            {"title_id": "shown", "genre": "horror"},
+        ],
+        moods=[],
+    )
+    taste = build_taste("user", graph_module=FakeGraph(session))
+    assert taste.genres == ["crime", "drama"]
+
+
 def test_taste_degrades_to_empty_when_the_graph_raises():
     class Broken:
         def _driver_session(self):

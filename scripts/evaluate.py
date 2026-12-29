@@ -204,6 +204,62 @@ def temporal_split(events: Sequence[Event], *, validation_fraction: float = 0.2,
     )
 
 
+def anti_leakage_temporal_split(
+    events: Sequence[Event], *, random_state: int = 42
+) -> TemporalSplit:
+    """Convert events to the new 70/15/15 anti-leakage partition.
+
+    This is an adapter for offline validation experiments; it does not run the
+    legacy final-test evaluation.  The original ``temporal_split`` function is
+    retained unchanged for compatibility with existing source-minimum tests.
+    """
+    from apps.api.ml.graph_data import Interaction
+    from apps.api.ml.split import three_way_split
+
+    interactions = [
+        Interaction(
+            event.user_id,
+            event.title_id,
+            event.weight,
+            timestamp=event.ts_utc,
+            source=event.source,
+            created_at_utc=event.ts_utc,
+        )
+        for event in events
+    ]
+    split = three_way_split(interactions, random_state=random_state)
+
+    def convert(rows) -> list[Event]:
+        return [
+            Event(
+                row.user_id,
+                row.item_id,
+                row.weight,
+                row.created_at_utc or datetime.fromtimestamp(
+                    row.timestamp, tz=timezone.utc
+                ).isoformat(),
+                row.source,
+            )
+            for row in rows
+        ]
+
+    train = convert(split.train_base)
+    validation = convert(split.val_ranker)
+    test = convert(split.test_final)
+    return TemporalSplit(
+        train,
+        validation,
+        test,
+        validation[0].ts_utc if validation else "",
+        test[0].ts_utc if test else "",
+    )
+
+
+# Explicit aliases for callers that prefer the fraction in the function name.
+split_70_15_15 = anti_leakage_temporal_split
+temporal_split_70_15_15 = anti_leakage_temporal_split
+
+
 def _discount(rank: int) -> float:
     return 1.0 / math.log2(rank + 2)  # rank is zero-based
 
@@ -429,16 +485,29 @@ class LightFMModel:
         self.position = {title: index for index, title in enumerate(self.catalogue)}
         if not events:
             raise ValueError("LightFM requires at least one training interaction")
+        from scripts.build_models import build_index
+        from scripts.train_stage1 import fit_lightfm
+
         users = sorted({event.user_id for event in events})
         user_features = ["user:content"] if content_only else ["user:content"]
-        item_feature_lists = [_item_features(record) for record in catalogue]
-        item_vocabulary = sorted({feature for features in item_feature_lists for feature in features})
+        # Use the same frequency-pruned registry projection as production;
+        # calling item_features(record) directly would create rare columns that
+        # the registered serving matrix does not contain.
+        order, feature_index = build_index(list(catalogue))
+        if order != self.catalogue:
+            raise ValueError("evaluation catalogue order differs from the registry projection")
+        item_feature_lists = [[] for _ in self.catalogue]
+        for feature, positions in feature_index.items():
+            for index in positions:
+                if 0 <= index < len(item_feature_lists):
+                    item_feature_lists[index].append(feature)
+        item_vocabulary = sorted(feature_index)
         dataset = Dataset(user_identity_features=not content_only, item_identity_features=not content_only)
         dataset.fit(users=users, items=list(range(len(self.catalogue))),
                     user_features=user_features, item_features=item_vocabulary)
         interactions = [(event.user_id, self.position[event.title_id], event.weight)
                         for event in events if event.title_id in self.position]
-        matrix, _ = dataset.build_interactions(interactions)
+        matrix, weights = dataset.build_interactions(interactions)
         user_matrix = dataset.build_user_features(
             [(user, ["user:content"]) for user in users], normalize=False
         )
@@ -447,8 +516,10 @@ class LightFMModel:
         )
         self.model = LightFM(loss="logistic", no_components=dimensions, learning_rate=learning_rate,
                              user_alpha=1e-6, item_alpha=1e-6, random_state=seed)
-        self.model.fit(matrix, user_features=user_matrix, item_features=item_matrix,
-                       epochs=epochs, num_threads=1, verbose=False)
+        # LightFM logistic consumes +/-1 labels and positive sample weights;
+        # reuse Stage 1's conversion instead of fitting signed weights as labels.
+        fit_lightfm(self.model, matrix, user_features=user_matrix, item_features=item_matrix,
+                    sample_weight=weights, epochs=epochs, num_threads=1)
         self.users = set(users)
         self._user_index = {user: index for index, user in enumerate(users)}
         self.user_matrix = user_matrix

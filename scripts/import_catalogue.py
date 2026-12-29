@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from datetime import datetime, timezone
 import re
 import sys
 import uuid
@@ -505,7 +506,6 @@ def build_record(
         "source": "wikidata", "source_id": source_qid, "match_method": "exact_id",
     }]
     for source, field in (("imdb", "imdb_ids"), ("tmdb", "tmdb_ids"),
-                          ("movielens", "movielens_ids"),
                           ("myanimelist", "myanimelist_ids"),
                           ("anilist", "anilist_ids"),
                           ("tvmaze", "tvmaze_ids")):
@@ -513,11 +513,22 @@ def build_record(
             {"source": source, "source_id": value, "match_method": "exact_id"}
             for value in split_labels(row.get(field))
         )
-    # A single-valued fixture field is common in hand-authored catalogues.
+    # Raw plural enrichment values are candidates, not verified crosswalk
+    # evidence.  Keep them visible for review without granting training-use
+    # provenance.  The singular curated field below remains the explicit
+    # reviewed path used by existing hand-authored catalogues.
+    aliases.extend(
+        {"source": "movielens", "source_id": value, "match_method": "unreviewed"}
+        for value in split_labels(row.get("movielens_ids"))
+    )
+    # The curated singular field is explicit operator input.  It becomes an
+    # auditable reviewed alias at the same boundary; plural candidates above
+    # remain unreviewed and can never become training join keys implicitly.
     if row.get("movielens_id"):
         aliases.append({
             "source": "movielens", "source_id": str(row["movielens_id"]),
-            "match_method": "reviewed",
+            "match_method": "reviewed", "reviewed_by": "catalogue_importer",
+            "reviewed_at": datetime.now(timezone.utc).isoformat(),
         })
 
     series_refs = [
@@ -545,6 +556,7 @@ def build_record(
                         or english_descriptions.get(source_qid) or None),
         "imdb_ids": split_labels(row.get("imdb_ids")),
         "tmdb_ids": split_labels(row.get("tmdb_ids")),
+        "movielens_id": str(row["movielens_id"]).strip() if row.get("movielens_id") else None,
         "movielens_ids": split_labels(row.get("movielens_ids")),
         "myanimelist_ids": split_labels(row.get("myanimelist_ids")),
         "anilist_ids": split_labels(row.get("anilist_ids")),

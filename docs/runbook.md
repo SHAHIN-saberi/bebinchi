@@ -343,6 +343,40 @@ default user.
 
 ---
 
+## Parallel ranker validation (package 2)
+
+The bundle-2 validation-only script never reads `test_final`:
+
+```bash
+PYTHONPATH=. BBCHI_SECRET_KEY=test-only BBCHI_NEO4J_PASSWORD=test-only \
+python scripts/validate_ranker.py \
+  --interactions data/derived/interactions.csv \
+  --catalogue data/derived/catalogue.json \
+  --scores /path/to/fitted-scores.json \
+  --split-seed 42 \
+  --output /tmp/bbchi-rank-validation.json
+```
+
+`--scores` accepts `{"gcn": {user: {title: score}}, "ml": {user: {title: score}}}`.
+Use the same `--split-seed` for training and validation; if omitted here, the
+script falls back to `--seed` for backward compatibility. Omitting `--scores`
+uses a deterministic fixture and is labelled
+`not_model_acceptance`; it cannot be used as quality evidence. Results are
+written to the JSON artifact and stdout.
+
+The 100-user latency diagnostic is separate from quality validation and uses
+synthetic scores/content only:
+
+```bash
+PYTHONPATH=. python scripts/benchmark_ranking.py \
+  --users 100 --catalogue-size 320 --ranker hist_gbdt \
+  --output /tmp/bbchi-latency.json
+```
+
+It reports p50/p95 in milliseconds and `test_final_evaluated=false`. No hosted
+deployment or new dependency is required. See `docs/evaluation.md` for the
+current smoke-result provenance and limits.
+
 ## 2. Everyday commands
 
 ```bash
@@ -522,6 +556,10 @@ never data.
 
 ### Step 0 — get the inputs
 
+Read [Data provenance and use gates](data-provenance.md) before downloading or
+redistributing MovieLens data. Dataset rights and reviewer-approved aliases
+are separate gates from CSV/schema verification.
+
 Two inputs are not in the repository, and both are deliberate:
 
 | Input | Where | Why not committed |
@@ -537,15 +575,19 @@ python google_drive/collect_wikidata_seed.py
 python scripts/fetch_data.py --set ml-25m
 ```
 
-`prepare_movielens.py` maps the 0.5–5.0 star scale onto the project's 1–10
-scale (a 5-star rating is 10/10), then applies the approved thresholds:
-**≥ 6 is positive (`1.0`)**, **≤ 4 is negative (`-1.0`)**, and the neutral
-band (4.5 stars → 9.0, and 2.5 stars → 5.0) is dropped. MovieLens `movieId`s
-are not project title IDs. The collector/importer therefore preserves exact
-IMDb and TMDb IDs, and the converter joins MovieLens `links.csv` to those IDs.
-It only accepts an unambiguous exact match; conflicting or unmapped IDs are
-skipped, never guessed. If there are no matches, training stops before writing
-an interactions file.
+`prepare_movielens.py` first maps the 0.5–5.0 star scale onto the project's
+0–10 scale with `(r − 0.5) × 10 / 4.5`, then applies the approved linear
+rating map. Thus 5 stars has weight `1`, 4 stars has weight `5/9`, 2.3 stars
+has weight `-0.2`, and converted values strictly between 4 and 6 are neutral
+and dropped. The source `value`/`rating` remains available for audit; the
+`weight` column is the derived model input. MovieLens `movieId`s are not
+project title IDs. The converter joins `links.csv` only through exact,
+unambiguous `movielens` aliases in the catalogue; IMDb and TMDb IDs are never
+fallback join keys. Conflicting or unmapped IDs are skipped and reported, and
+if there are no matches training stops before writing an interactions file.
+Dataset users use the namespaced `ml25m:u<id>` key. Repeated source rows are
+preserved for the common signed/clipped per-pair collapse in the splitter;
+the old per-user 20/10 caps are not applied by default.
 
 ### Step 1 — catalogue
 

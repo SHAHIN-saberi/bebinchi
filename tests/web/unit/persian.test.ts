@@ -63,6 +63,12 @@ describe("reasonLabel", () => {
     assert.equal(reasonLabel("mood:tense"), "پرتنش");
   });
 
+  test("two-hop explanation codes have readable Persian labels", () => {
+    assert.equal(reasonLabel("shared_director"), "کارگردان مشترک با علاقه‌مندی‌های شما");
+    assert.equal(reasonLabel("shared_genre:drama"), "ژانر مشترک با علاقه‌مندی‌های شما: درام");
+    assert.equal(reasonLabel("shared_mood:warm"), "حال‌وهوای مشترک با علاقه‌مندی‌های شما: گرم و صمیمی");
+  });
+
   test("an unknown code renders nothing rather than the raw token", () => {
     assert.equal(reasonLabel("popularity"), null);
     assert.equal(reasonLabel("genre:not_a_genre"), null);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify manually downloaded MovieLens files and install them in data/raw/.
+"""Verify MovieLens CSV schemas and stage files in ``data/raw/``.
 
 Examples:
     python scripts/verify_movielens.py --set ml-25m --source C:/Downloads/ml-25m.zip
@@ -7,6 +7,9 @@ Examples:
 
 ZIPs and already-extracted directories are accepted. Only the three CSVs the
 training pipeline needs are copied: ratings.csv, links.csv, and movies.csv.
+This is a schema/integrity check, **not** a rights approval, official-source
+checksum verification, or catalogue-crosswalk review; see
+``docs/data-provenance.md`` before training or redistribution.
 """
 from __future__ import annotations
 
@@ -45,8 +48,10 @@ def _validate_csv(name: str, stream: TextIO) -> int:
                 user_id = int(row["userId"])
                 rating = float(row["rating"])
                 int(row["timestamp"])
-                if user_id <= 0 or not 0 < rating <= 5:
+                if user_id <= 0 or not 0.5 <= rating <= 5:
                     raise ValueError("userId/rating is outside MovieLens bounds")
+                if (rating * 2) != int(rating * 2):
+                    raise ValueError("rating must use half-star increments")
             elif name == "movies.csv" and not (row.get("title") or "").strip():
                 raise ValueError("title is empty")
         except (TypeError, ValueError, KeyError) as exc:
@@ -133,9 +138,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"MovieLens verification failed: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Verified {args.set}; training files are ready in {destination}")
+    print(f"Schema-verified {args.set}; staged files in {destination}")
     for name, count in counts.items():
         print(f"  {name}: {count:,} valid rows")
+    print(
+        "Rights, official-source checksum, and reviewed catalogue aliases "
+        "are still required; see docs/data-provenance.md."
+    )
     return 0
 
 
